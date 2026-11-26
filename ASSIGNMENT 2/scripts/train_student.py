@@ -20,6 +20,7 @@ import json
 import math
 import os
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -140,6 +141,42 @@ def atomic_write_text(path: Path, contents: str) -> None:
     tmp_path = path.with_name(path.name + ".tmp")
     tmp_path.write_text(contents)
     os.replace(tmp_path, path)
+
+
+def atomic_backup_copy(src: Path, dst_dir: Path) -> None:
+    """Atomically copy a checkpoint/log artifact to backup storage."""
+    if not src.is_file():
+        return
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / src.name
+    tmp = dst_dir / f".{src.name}.tmp"
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _worker_init_fn(worker_id: int) -> None:
+    """Bound per-worker OpenCV/PyTorch threads to stop CPU thrashing on Slurm."""
+    try:
+        import cv2
+        cv2.setNumThreads(0)
+    except Exception:
+        pass
+    try:
+        torch.set_num_threads(1)
+    except Exception:
+        pass
+    seed = (torch.initial_seed() + worker_id) % (2 ** 32)
+    random.seed(seed)
+    np.random.seed(seed)
+
+
+def get_code_revision() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except Exception:
+        return "unknown"
 
 
 def set_seed(seed: int = 42) -> None:
@@ -563,6 +600,12 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=int(p_cfg.get("seed", 42)))
     p.add_argument("--device", default="auto")
     p.add_argument("--resume", default=None)
+    p.add_argument("--strict-revision", action="store_true",
+                   help="Reject resume checkpoints whose git commit hash differs from HEAD")
+    p.add_argument("--backup-dir", default=None,
+                   help="Optional persistent directory for periodic atomic checkpoint backups")
+    p.add_argument("--backup-every", type=int, default=5,
+                   help="Mirror latest/best checkpoints to --backup-dir every N epochs (0 disables periodic sync)")
     p.add_argument("--sanity-overfit", action="store_true")
     args = p.parse_args()
 
@@ -646,15 +689,13 @@ def main() -> None:
 
     tiles_dir = Path(args.tiles_dir)
     source_fingerprint = source_tiles_fingerprint(tiles_dir) if (tiles_dir / "manifest.json").is_file() else None
-    try:
-        code_revision = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True, stderr=subprocess.DEVNULL
-        ).strip()
-    except Exception:
-        code_revision = "unknown"
+    code_revision = get_code_revision()
     out_dir = Path(args.out_dir)
+    backup_ckpt_dir = Path(args.backup_dir) if args.backup_dir else None
     if is_main:
         out_dir.mkdir(parents=True, exist_ok=True)
+        for stale_tmp in out_dir.glob("*.tmp"):
+            stale_tmp.unlink(missing_ok=True)
     if is_ddp:
         dist.barrier()
 
@@ -676,6 +717,7 @@ def main() -> None:
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     pin_mem = device.type == "cuda"
     pers_w = args.workers > 0
+    w_init = _worker_init_fn if args.workers > 0 else None
 
     train_ds = PCBTileDataset(
         tiles_dir, split="train", max_instances=args.num_queries,
@@ -694,14 +736,14 @@ def main() -> None:
             train_loader = DataLoader(
                 train_ds, batch_size=args.batch_size, sampler=train_sampler,
                 num_workers=args.workers, collate_fn=collate_fn, pin_memory=pin_mem,
-                persistent_workers=pers_w,
+                persistent_workers=pers_w, worker_init_fn=w_init,
             )
         else:
             train_sampler = None
             train_loader = DataLoader(
                 train_ds, batch_size=args.batch_size, shuffle=True,
                 num_workers=args.workers, collate_fn=collate_fn, pin_memory=pin_mem,
-                persistent_workers=pers_w,
+                persistent_workers=pers_w, worker_init_fn=w_init,
             )
     else:
         base_sampler = build_repeat_factor_sampler(
@@ -718,14 +760,14 @@ def main() -> None:
             train_loader = DataLoader(
                 train_ds, batch_size=args.batch_size, sampler=train_sampler,
                 num_workers=args.workers, collate_fn=collate_fn, pin_memory=pin_mem,
-                persistent_workers=pers_w,
+                persistent_workers=pers_w, worker_init_fn=w_init,
             )
         else:
             train_sampler = None
             train_loader = DataLoader(
                 train_ds, batch_size=args.batch_size, sampler=base_sampler,
                 num_workers=args.workers, collate_fn=collate_fn, pin_memory=pin_mem,
-                persistent_workers=pers_w,
+                persistent_workers=pers_w, worker_init_fn=w_init,
             )
 
     if is_ddp:
@@ -733,13 +775,13 @@ def main() -> None:
         val_loader = DataLoader(
             val_subset, batch_size=args.batch_size, shuffle=False,
             num_workers=args.workers, collate_fn=collate_fn, pin_memory=pin_mem,
-            persistent_workers=pers_w,
+            persistent_workers=False, worker_init_fn=w_init,
         )
     else:
         val_loader = DataLoader(
             val_ds, batch_size=args.batch_size, shuffle=False,
             num_workers=args.workers, collate_fn=collate_fn, pin_memory=pin_mem,
-            persistent_workers=pers_w,
+            persistent_workers=False, worker_init_fn=w_init,
         )
 
     load_pretrained_now = args.pretrained and not will_resume
@@ -836,7 +878,7 @@ def main() -> None:
             raise RuntimeError(
                 f"Checkpoint {args.resume} is not a full epoch-boundary resume checkpoint; "
                 f"missing {missing_resume_fields}. Use the matching latest_*.ckpt or "
-                "--force-retrain to start over."
+                "start a fresh run without --resume."
             )
         if ck.get("run_name") != run_name or int(ck.get("run_id", -1)) != int(args.run):
             raise RuntimeError(
@@ -846,18 +888,36 @@ def main() -> None:
         if ck.get("model_config") != raw_model.get_config():
             raise RuntimeError(
                 f"Resume checkpoint {args.resume} has a different model configuration; "
-                "use --force-retrain to start a fresh run."
+                "start a fresh run without --resume."
             )
         if ck.get("source_tiles_fingerprint") != source_fingerprint:
             raise RuntimeError(
                 f"Resume checkpoint {args.resume} was made from different or unverifiable source tiles; "
-                "use --force-retrain to start a fresh run."
+                "start a fresh run without --resume."
             )
-        if ck.get("training_protocol") != training_protocol:
+        saved_proto = dict(ck.get("training_protocol") or {})
+        curr_proto = dict(training_protocol)
+        saved_rev = saved_proto.pop("code_revision", None)
+        curr_rev = curr_proto.pop("code_revision", None)
+        if saved_proto != curr_proto:
+            diff_keys = [
+                k for k in sorted(set(saved_proto) | set(curr_proto))
+                if saved_proto.get(k) != curr_proto.get(k)
+            ]
             raise RuntimeError(
-                f"Resume checkpoint {args.resume} used a different training protocol; "
-                "use --force-retrain to start a fresh run."
+                f"Resume checkpoint {args.resume} used a different training protocol ({diff_keys}); "
+                "start a fresh run without --resume."
             )
+        if saved_rev != curr_rev:
+            if args.strict_revision:
+                raise RuntimeError(
+                    f"Resume checkpoint {args.resume} has code_revision={saved_rev!r} != {curr_rev!r} (--strict-revision)."
+                )
+            if is_main:
+                print(
+                    f"[WARN] Resuming {run_name} across code revision change ({saved_rev} -> {curr_rev}); "
+                    "hyperparameters & source tiles match."
+                )
         resume_ck = ck
         raw_model.load_state_dict(ck.get("raw_state_dict", ck["state_dict"]))
         if "optimizer_state" in ck:
@@ -986,6 +1046,16 @@ def main() -> None:
             if is_better:
                 atomic_torch_save(best_payload, best_ckpt)
 
+            if backup_ckpt_dir is not None and (
+                (args.backup_every > 0 and epoch % args.backup_every == 0)
+                or epoch == args.epochs
+                or is_better
+            ):
+                atomic_backup_copy(latest_ckpt, backup_ckpt_dir)
+                atomic_backup_copy(hist_path, backup_ckpt_dir)
+                if best_ckpt.is_file():
+                    atomic_backup_copy(best_ckpt, backup_ckpt_dir)
+
             inst_str = (
                 f" | F1_inst={val_metrics['f1_iou50']:.4f} AP50={val_metrics['AP50']:.4f} Joint={val_metrics['utility_joint']:.4f}"
                 if do_inst and "f1_iou50" in val_metrics else ""
@@ -1021,7 +1091,12 @@ def main() -> None:
             "checkpoint": str(best_ckpt),
             "history": str(hist_path),
         }
-        atomic_write_text(out_dir / f"{run_name}_stats.json", json.dumps(stats_out, indent=2))
+        stats_path = out_dir / f"{run_name}_stats.json"
+        atomic_write_text(stats_path, json.dumps(stats_out, indent=2))
+        if backup_ckpt_dir is not None:
+            atomic_backup_copy(stats_path, backup_ckpt_dir)
+            atomic_backup_copy(best_ckpt, backup_ckpt_dir)
+            atomic_backup_copy(hist_path, backup_ckpt_dir)
         print(f"\nTraining Finished ({run_name}) -> Best Utility {best_utility:.4f} @ Ep {best_data['epoch']}")
 
     if is_ddp and dist.is_initialized():

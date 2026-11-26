@@ -61,7 +61,7 @@ def _eval_sem_per_class_vector(
 ) -> Dict[str, Any]:
     """Evaluate exact confusion counts for per-class thresholds aligned to `taus`."""
     per_class: Dict[str, Dict[str, Any]] = {}
-    f1_sup, iou_sup = [], []
+    p_sup, r_sup, f1_sup, iou_sup = [], [], [], []
     f1_seen, iou_seen = [], []
     halluc_px = 0
     for cid, cname in enumerate(CLASSES, 1):
@@ -78,6 +78,8 @@ def _eval_sem_per_class_vector(
         f1 = float(2.0 * p * r / (p + r)) if (p + r) > 0 else 0.0
         iou = float(tp / (tp + fp + fn)) if (tp + fp + fn) > 0 else 0.0
         if gt_pix > 0:
+            p_sup.append(p)
+            r_sup.append(r)
             f1_sup.append(f1)
             iou_sup.append(iou)
         elif fp > 0:
@@ -94,11 +96,15 @@ def _eval_sem_per_class_vector(
             "gt_pixels": gt_pix,
             "pred_pixels": pred_pix,
         }
+    mp = float(np.mean(p_sup)) if p_sup else 0.0
+    mr = float(np.mean(r_sup)) if r_sup else 0.0
     mf1 = float(np.mean(f1_sup)) if f1_sup else 0.0
     miou = float(np.mean(iou_sup)) if iou_sup else 0.0
     mf1_seen = float(np.mean(f1_seen)) if f1_seen else 0.0
     miou_seen = float(np.mean(iou_seen)) if iou_seen else 0.0
     return {
+        "macro_precision": round(mp, 4),
+        "macro_recall": round(mr, 4),
         "macro_f1": round(mf1, 4),
         "mIoU": round(miou, 4),
         "utility_C1": round(0.75 * mf1 + 0.25 * miou, 4),
@@ -356,6 +362,7 @@ def main() -> None:
         run_summary = {
             "run_id": ckpt.get("run_id", 3),
             "run_name": ckpt.get("run_name", "run3_full"),
+            "calibrated": True,
             "source_tiles_fingerprint": tiles_fingerprint,
             "code_revision": ckpt.get("code_revision"),
             "instance_validation_provenance": (
@@ -371,6 +378,7 @@ def main() -> None:
             "peak_vram_mb": peak_vram_mb,
             "efficiency_E_i": round(e_i, 4),
             "best_epoch": ckpt.get("epoch", 0),
+            "checkpoint": str(args.checkpoint),
             "val_loss": val_loss_mean,
             "val_metrics": {
                 "macro_precision": sem_full.get("macro_precision"),

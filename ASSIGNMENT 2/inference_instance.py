@@ -823,19 +823,21 @@ def main() -> None:
 
         gradcam_logs = []
         if args.gradcam and kept:
-            chosen, seen_cls = [], set()
+            chosen, seen_cls, chosen_ids = [], set(), set()
             by_sc = sorted(kept, key=lambda z: z["score"], reverse=True)
             for cand in by_sc:
                 if cand["category_id"] not in seen_cls:
                     chosen.append(cand)
+                    chosen_ids.add(id(cand))
                     seen_cls.add(cand["category_id"])
                 if len(chosen) >= 5:
                     break
             for cand in by_sc:
                 if len(chosen) >= 5:
                     break
-                if cand not in chosen:
+                if id(cand) not in chosen_ids:
                     chosen.append(cand)
+                    chosen_ids.add(id(cand))
 
             for g_i, c_inst in enumerate(chosen, 1):
                 cam, y_inst = compute_instance_gradcam(model, c_inst["tile_pad"], device, c_inst["category_id"], c_inst["query_idx"])

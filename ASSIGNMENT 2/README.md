@@ -67,7 +67,13 @@ bash scripts/run_ablation.sh --tiles-dir data/prepared_tiles_v2 --epochs 80
 Outputs:
 - Winner checkpoints with source-calibrated global and shrinkage-smoothed per-class thresholds: `checkpoints/best_semantic.ckpt` & `checkpoints/best_instance.ckpt`
 - Measured validation metrics & threshold sweeps: `semantic_stats.json` & `instance_stats.json`
-- Measured charts: `results/plots/{loss_curves,validation_metrics,threshold_sweeps,class_metrics,ablation_tradeoff}.png`
+- Measured charts: `results/plots/{loss_curves,validation_metrics,threshold_sweeps,per_class_threshold_sweeps,class_metrics,ablation_tradeoff}.png` (+ `.svg` and `plot_manifest.json`)
+
+For unattended Slurm execution of Runs 1–3 with automatic epoch-level checkpoint recovery, Home backup syncing (`--backup-dir`), and per-run `--stats-only` calibration:
+```bash
+bash scripts/hpc_prepare_env.sh --download-wheels --cache-backbone
+sbatch scripts/hpc_train_all.sh
+```
 
 ### 3.4 Standalone Zero-Shot DSLR Inference & Grad-CAM (`Zero src/ Imports`)
 Both inference pipelines use only `torch`, `numpy`, `cv2`, and `PIL` with `1024×1024` sliding windows (`stride=768`), deterministic studio-table suppression (`detect_board_mask`), and differentiable Grad-CAM on `pixel_decoder.mask_features_out`:

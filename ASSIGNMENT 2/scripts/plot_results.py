@@ -16,6 +16,15 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    HAS_MPL = True
+except Exception:
+    HAS_MPL = False
+    plt = None  # type: ignore[assignment]
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 PALETTE = ("#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#17becf")
@@ -150,11 +159,72 @@ def save_svg_png(out_dir: Path, filename: str, svg: str) -> None:
         subprocess.run([conv, str(svg_path), str(png_path)], check=True, capture_output=True)
 
 
+def _save_mpl_fig(fig: Any, out_dir: Path, filename: str) -> None:
+    svg_path = out_dir / Path(filename).with_suffix(".svg")
+    png_path = out_dir / filename
+    tmp_svg = out_dir / f".{svg_path.name}.tmp"
+    tmp_png = out_dir / f".{png_path.name}.tmp"
+    fig.savefig(tmp_svg, format="svg", dpi=150, bbox_inches="tight")
+    fig.savefig(tmp_png, format="png", dpi=150, bbox_inches="tight")
+    tmp_svg.replace(svg_path)
+    tmp_png.replace(png_path)
+    plt.close(fig)
+
+
 def render_chart(
     out_dir: Path, filename: str, title: str, xlabel: str, ylabel: str,
     series: list[dict[str, Any]], x_ticks: list[tuple[float, str]] | None = None,
+    scatter_labels: bool = False,
 ) -> bool:
     pts = [p for s in series for seg in s["segments"] for p in seg]
+    if HAS_MPL:
+        if not pts:
+            fig, ax = plt.subplots(figsize=(10, 5.5))
+            ax.axis("off")
+            ax.set_title(title, fontsize=14, fontweight="bold", pad=12)
+            ax.text(0.5, 0.5, "No measured records supplied", ha="center", va="center", fontsize=12, transform=ax.transAxes)
+            _save_mpl_fig(fig, out_dir, filename)
+            return False
+
+        fig, ax = plt.subplots(figsize=(11, 6.2))
+        ax.set_title(title, fontsize=14, fontweight="bold", pad=12)
+        ax.set_xlabel(xlabel, fontsize=11)
+        ax.set_ylabel(ylabel, fontsize=11)
+        ax.grid(True, linestyle="--", alpha=0.35)
+
+        for idx, s in enumerate(series):
+            col = PALETTE[idx % len(PALETTE)]
+            ls = ["-", "--", "-.", ":"][(idx // len(PALETTE)) % 4]
+            labeled = False
+            for seg in s["segments"]:
+                if not seg:
+                    continue
+                xs_seg = [p[0] for p in seg]
+                ys_seg = [p[1] for p in seg]
+                marker = "o" if len(seg) <= 25 else None
+                ax.plot(
+                    xs_seg, ys_seg,
+                    color=col, linestyle=ls, linewidth=2.0,
+                    marker=marker, markersize=5 if len(seg) == 1 else 3.5,
+                    label=(s["label"] if not labeled else None),
+                )
+                labeled = True
+                if scatter_labels and len(seg) == 1:
+                    ax.annotate(
+                        s["label"], (xs_seg[0], ys_seg[0]),
+                        textcoords="offset points", xytext=(6, 4 + (idx % 3 - 1) * 9),
+                        fontsize=8, color=col,
+                    )
+
+        if x_ticks:
+            ax.set_xticks([t[0] for t in x_ticks])
+            ax.set_xticklabels([t[1] for t in x_ticks], rotation=35 if len(x_ticks) > 10 else 0, ha="right" if len(x_ticks) > 10 else "center", fontsize=9)
+        if len(series) > 0:
+            ncol = 1 if len(series) <= 8 else (2 if len(series) <= 18 else 3)
+            ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=ncol, fontsize=8.5, frameon=True)
+        _save_mpl_fig(fig, out_dir, filename)
+        return True
+
     if not pts:
         svg = (
             f'<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="680">'
@@ -213,6 +283,69 @@ def render_chart(
     return True
 
 
+def render_per_class_threshold_grid(
+    out_dir: Path,
+    filename: str,
+    class_curves: dict[str, dict[str, list[tuple[float, float]]]],
+    fallback_series: list[dict[str, Any]],
+) -> bool:
+    """Render readable per-class threshold sweeps faceted by class when matplotlib is available."""
+    if not HAS_MPL:
+        return render_chart(
+            out_dir, filename, "Per-Class P/R/F1 vs Threshold", "Confidence Threshold", "Score", fallback_series
+        )
+    if not class_curves:
+        return render_chart(
+            out_dir, filename, "Per-Class P/R/F1 vs Threshold", "Confidence Threshold", "Score", []
+        )
+
+    cnames = sorted(class_curves.keys())
+    n = len(cnames)
+    ncols = min(5, max(1, n))
+    nrows = math.ceil(n / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.4 * ncols, 2.7 * nrows), sharex=True, sharey=True)
+    axes_arr = [axes] if (nrows * ncols == 1) else list(axes.flat)
+
+    style_map = {
+        "semantic P": ("#1f77b4", "-", 1.3),
+        "semantic R": ("#ff7f0e", "-", 1.3),
+        "semantic F1": ("#2ca02c", "-", 2.0),
+        "instance P": ("#1f77b4", "--", 1.2),
+        "instance R": ("#ff7f0e", "--", 1.2),
+        "instance F1": ("#d62728", "--", 2.0),
+    }
+
+    legend_handles = {}
+    for idx, cname in enumerate(cnames):
+        ax = axes_arr[idx]
+        ax.set_title(cname, fontsize=10, fontweight="bold")
+        ax.grid(True, linestyle=":", alpha=0.4)
+        ax.set_ylim(-0.02, 1.04)
+        ax.set_xlim(0.0, 1.02)
+        for lbl, pts in class_curves[cname].items():
+            if not pts:
+                continue
+            col, ls, lw = style_map.get(lbl, ("#555555", "-", 1.2))
+            line, = ax.plot([p[0] for p in pts], [p[1] for p in pts], color=col, linestyle=ls, linewidth=lw, label=lbl)
+            if lbl not in legend_handles:
+                legend_handles[lbl] = line
+
+    for j in range(n, len(axes_arr)):
+        axes_arr[j].axis("off")
+
+    fig.suptitle("Per-Class Precision / Recall / F1 vs Threshold (Source Validation)", fontsize=14, fontweight="bold", y=1.01)
+    fig.supxlabel("Confidence Threshold", fontsize=11)
+    fig.supylabel("Score", fontsize=11)
+    if legend_handles:
+        fig.legend(
+            legend_handles.values(), legend_handles.keys(),
+            loc="upper center", bbox_to_anchor=(0.5, 0.99), ncol=min(6, len(legend_handles)), fontsize=9, frameon=True
+        )
+    fig.tight_layout(rect=[0.02, 0.02, 1.0, 0.94])
+    _save_mpl_fig(fig, out_dir, filename)
+    return True
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--out", default="results/plots")
@@ -252,6 +385,7 @@ def main() -> None:
                 trade_s.append({"label": f"{name} C2", "segments": [[(r["params_inference"], best_c2)]]})
 
     thr_s, per_cls_thr_s = [], []
+    per_cls_grid: dict[str, dict[str, list[tuple[float, float]]]] = {}
     for tp in [resolve_path(x) for x in args.threshold_data]:
         if not tp.is_file():
             continue
@@ -272,18 +406,16 @@ def main() -> None:
             if pts:
                 thr_s.append({"label": f"{tp.stem}: {lbl}", "segments": [pts]})
 
-        # Per-class P/R/F1 vs threshold [0, 1] for highest-support and lowest-support active classes
+        # Plot every class with validation support; the spec requires per-class threshold curves.
         cls_rows = vm.get("per_class", [])
         if cls_rows:
             def _sup(r: dict[str, Any]) -> int:
                 return int(r.get("gt_pixels") or (int(r.get("tp", 0)) + int(r.get("fn", 0))))
-            ranked_cls = sorted([r for r in cls_rows if _sup(r) > 0], key=_sup, reverse=True)
-            chosen_names: list[str] = []
-            for r in ranked_cls[:2] + ranked_cls[-2:]:
-                cname = str(r.get("class_code", ""))
-                if cname and cname not in chosen_names:
-                    chosen_names.append(cname)
-            for cname in chosen_names:
+            supported_cls = sorted(
+                {str(r.get("class_code", "")) for r in cls_rows if _sup(r) > 0} - {""}
+            )
+            task_tag = tp.stem.replace("_stats", "")
+            for cname in supported_cls:
                 for metric_k, m_lbl in (("precision", "P"), ("recall", "R"), ("f1", "F1")):
                     cpts = [
                         (float(r["threshold"]), float(r["per_class_prf"][cname][metric_k]))
@@ -291,7 +423,8 @@ def main() -> None:
                         if isinstance(r.get("per_class_prf"), dict) and cname in r["per_class_prf"]
                     ]
                     if cpts:
-                        per_cls_thr_s.append({"label": f"{tp.stem.replace('_stats', '')} {cname} {m_lbl}", "segments": [cpts]})
+                        per_cls_thr_s.append({"label": f"{task_tag} {cname} {m_lbl}", "segments": [cpts]})
+                        per_cls_grid.setdefault(cname, {})[f"{task_tag} {m_lbl}"] = cpts
 
     cls_s, cls_ticks = [], None
     for cp in [resolve_path(x) for x in args.class_data]:
@@ -310,11 +443,13 @@ def main() -> None:
         "loss_curves.png": render_chart(out_dir, "loss_curves.png", "Training Loss", "Epoch", "Loss", loss_s),
         "validation_metrics.png": render_chart(out_dir, "validation_metrics.png", "Source Validation Metrics", "Epoch", "Score", val_s),
         "threshold_sweeps.png": render_chart(out_dir, "threshold_sweeps.png", "P/R/F1 & Metric Threshold Sweep (Source Val)", "Confidence Threshold", "Score", thr_s),
-        "per_class_threshold_sweeps.png": render_chart(
-            out_dir, "per_class_threshold_sweeps.png", "Per-Class P/R/F1 vs Threshold", "Confidence Threshold", "Score", per_cls_thr_s
+        "per_class_threshold_sweeps.png": render_per_class_threshold_grid(
+            out_dir, "per_class_threshold_sweeps.png", per_cls_grid, per_cls_thr_s
         ),
         "class_metrics.png": render_chart(out_dir, "class_metrics.png", "Per-Class Precision / Recall / F1", "Class", "Score", cls_s, x_ticks=cls_ticks),
-        "ablation_tradeoff.png": render_chart(out_dir, "ablation_tradeoff.png", "Ablation Tradeoff (C1 & C2)", "Inference Params", "Utility (C1 / C2)", trade_s),
+        "ablation_tradeoff.png": render_chart(
+            out_dir, "ablation_tradeoff.png", "Ablation Tradeoff (C1 & C2)", "Inference Params", "Utility (C1 / C2)", trade_s, scatter_labels=True
+        ),
     }
     manifest = {
         "runs": {k: {"epochs": sorted(v["records"]), "params_inference": v["params_inference"]} for k, v in runs.items()},

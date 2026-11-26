@@ -115,6 +115,9 @@ elif [ -d "$REPO_ROOT/GraphPCB/Graph-F/image_dir" ] && [ -d "$REPO_ROOT/GraphPCB
 fi
 if [ -n "$GRAPHPCB_PATH" ]; then
     echo "[OK] GraphPCB: $GRAPHPCB_PATH"
+elif [ -L "$REPO_ROOT/data/GraphPCB" ] && [ ! -e "$REPO_ROOT/data/GraphPCB" ]; then
+    echo "[MISSING] data/GraphPCB is a broken local symlink ($(readlink "$REPO_ROOT/data/GraphPCB")). Copy GraphPCB into data/GraphPCB or pass --graphpcb /path/to/GraphPCB."
+    OK=0
 else
     echo "[MISSING] GraphPCB not found (checked GRAPHPCB_DIR='$GRAPHPCB_ARG', data/GraphPCB)."
     OK=0

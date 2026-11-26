@@ -69,6 +69,8 @@ EFFECTIVE_BATCH="${EFFECTIVE_BATCH:-8}"
 DEVICE="${DEVICE:-auto}"
 CROP_SIZE="${CROP_SIZE:-}"
 WORKERS="${WORKERS:-}"
+RUNS="${RUNS:-1 2 3}"
+BACKUP_EVERY="${BACKUP_EVERY:-5}"
 TILES_DIR="${TILES_DIR:-data/prepared_tiles_v2}"
 HANDOFF_DIR="${HANDOFF_DIR:-Handoff Folder}"
 GRAPHPCB_DIR="${GRAPHPCB_DIR:-auto}"
@@ -97,6 +99,8 @@ while [[ $# -gt 0 ]]; do
         --device)                 DEVICE="$2";          shift 2 ;;
         --crop-size)              CROP_SIZE="$2";       shift 2 ;;
         --workers)                WORKERS="$2";         shift 2 ;;
+        --runs)                   RUNS="$2";            shift 2 ;;
+        --backup-every)           BACKUP_EVERY="$2";    shift 2 ;;
         --tiles-dir)              TILES_DIR="$2";       shift 2 ;;
         --handoff)                HANDOFF_DIR="$2";     shift 2 ;;
         --graphpcb)               GRAPHPCB_DIR="$2";    shift 2 ;;
@@ -117,7 +121,7 @@ while [[ $# -gt 0 ]]; do
         --min-gradcam)            MIN_GRADCAM="$2";     shift 2 ;;
         --skip-dslr-inference)    RUN_DSLR_INFERENCE=0; shift ;;
         -h|--help)
-            echo "Usage: [sbatch] scripts/hpc_train_all.sh [--epochs 80] [--batch-size 2] [--effective-batch 8] [--tiles-dir DIR] [--handoff DIR] [--graphpcb DIR] [--dslr-dir DIR] [--backup-dir DIR] [--skip-dslr-inference]"
+            echo "Usage: [sbatch] scripts/hpc_train_all.sh [--epochs 80] [--runs '1 2 3'] [--batch-size 2] [--effective-batch 8] [--tiles-dir DIR] [--handoff DIR] [--graphpcb DIR] [--dslr-dir DIR] [--backup-dir DIR] [--backup-every 5] [--skip-dslr-inference]"
             exit 0
             ;;
         *)
@@ -150,7 +154,7 @@ fi
 
 # Bootstrap offline venv on compute node if cached wheels exist and venv is not populated yet
 if [ -z "${PYTHON:-}" ] && [ -d "$WHEELS_DIR" ] && ls "$WHEELS_DIR"/*.whl >/dev/null 2>&1; then
-    if [ ! -x "$VENV_DIR/bin/python3" ] || ! "$VENV_DIR/bin/python3" -c "import torch, timm, cv2, scipy, matplotlib, yaml" >/dev/null 2>&1; then
+    if [ ! -x "$VENV_DIR/bin/python3" ] || ! "$VENV_DIR/bin/python3" -c "import torch, timm, cv2, scipy, matplotlib, yaml, safetensors, PIL, tqdm" >/dev/null 2>&1; then
         echo "=== [Step 0] Creating Compute-Node Python Venv at $VENV_DIR from Cached Wheels ==="
         BASE_PY="$(command -v python3)"
         "$BASE_PY" -m venv "$VENV_DIR"
@@ -216,8 +220,11 @@ if [ -z "$WORKERS" ]; then
         WORKERS=2
     fi
 fi
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$(( TOTAL_CPUS > 1 ? (TOTAL_CPUS / (NGPUS > 0 ? NGPUS : 1)) : 1 ))}"
-[ "$OMP_NUM_THREADS" -lt 1 ] && OMP_NUM_THREADS=1
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-1}"
+export OPENCV_LOG_LEVEL="${OPENCV_LOG_LEVEL:-ERROR}"
 
 echo "============================================================"
 echo "HPC Single-Job Pipeline Start: $(date)"
@@ -247,19 +254,55 @@ backup_file() {
         local dst="$BACKUP_DIR"
         [ -n "$sub" ] && dst="$BACKUP_DIR/$sub"
         mkdir -p "$dst"
-        cp -rf "$src" "$dst/"
+        if [ -d "$src" ]; then
+            cp -rf "$src" "$dst/" || true
+        else
+            local base
+            base="$(basename "$src")"
+            local tmp="$dst/.${base}.tmp.$$"
+            cp -f "$src" "$tmp" && mv -f "$tmp" "$dst/$base" || rm -f "$tmp"
+        fi
     fi
+}
+
+restore_run_artifacts_from_backup() {
+    local rname="$1"
+    [ -z "$BACKUP_DIR" ] && return 0
+    local bckpt="$BACKUP_DIR/checkpoints"
+    [ -d "$bckpt" ] || return 0
+    mkdir -p "$OUT_DIR"
+    local fname
+    for fname in "latest_${rname}.ckpt" "best_${rname}.ckpt" "${rname}_history.json" "${rname}_stats.json"; do
+        local local_f="$OUT_DIR/$fname"
+        local bak_f="$bckpt/$fname"
+        [ -f "$bak_f" ] || continue
+        local need_restore=0
+        if [ ! -f "$local_f" ]; then
+            need_restore=1
+        elif [[ "$fname" == *.ckpt ]]; then
+            "$PYTHON" -c 'import sys, torch; torch.load(sys.argv[1], map_location="cpu", weights_only=False)' "$local_f" >/dev/null 2>&1 || need_restore=1
+        elif [[ "$fname" == *.json ]]; then
+            "$PYTHON" -c 'import json, sys; json.loads(open(sys.argv[1]).read())' "$local_f" >/dev/null 2>&1 || need_restore=1
+        fi
+        if [ "$need_restore" = "1" ]; then
+            echo "[Recover] Restoring $fname from $bak_f -> $local_f"
+            cp -f "$bak_f" "$local_f.tmp" && mv -f "$local_f.tmp" "$local_f"
+        fi
+    done
 }
 
 backup_progress_on_failure() {
     local status=$?
+    set +e
     if [ "$status" -ne 0 ] && [ -n "$BACKUP_DIR" ]; then
-        for item in "$OUT_DIR"/latest_*.ckpt "$OUT_DIR"/best_run*.ckpt "$OUT_DIR"/*_history.json "$OUT_DIR"/*_stats.json; do
+        echo "[Trap] Preserving progress after non-zero exit ($status) -> $BACKUP_DIR"
+        for item in "$OUT_DIR"/latest_*.ckpt "$OUT_DIR"/best_run*.ckpt "$OUT_DIR"/best_semantic.ckpt "$OUT_DIR"/best_instance.ckpt "$OUT_DIR"/*_history.json "$OUT_DIR"/*_stats.json; do
             [ -e "$item" ] && backup_file "$item" "checkpoints"
         done
         [ -f "$STATS_DIR/semantic_stats.json" ] && backup_file "$STATS_DIR/semantic_stats.json"
         [ -f "$STATS_DIR/instance_stats.json" ] && backup_file "$STATS_DIR/instance_stats.json"
-        [ -f "$ARCHIVE_PATH" ] && cp -f "$ARCHIVE_PATH" "$BACKUP_DIR/"
+        [ -d "$RESULTS_DIR" ] && backup_file "$RESULTS_DIR"
+        [ -f "$ARCHIVE_PATH" ] && backup_file "$ARCHIVE_PATH"
     fi
     return "$status"
 }
@@ -339,21 +382,52 @@ hist = out_dir / f"{name}_history.json"
 if not (best.is_file() and stats.is_file() and hist.is_file()):
     sys.exit(1)
 try:
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    try:
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        revision = None
     ckpt = torch.load(best, map_location="cpu", weights_only=False)
     summary = json.loads(stats.read_text())
     fingerprint = source_tiles_fingerprint(tiles_dir)
     if ckpt.get("run_name") != name or ckpt.get("source_tiles_fingerprint") != fingerprint:
         sys.exit(1)
-    if ckpt.get("code_revision") != revision or summary.get("code_revision") != revision:
-        sys.exit(1)
     if summary.get("run_name") != name or summary.get("source_tiles_fingerprint") != fingerprint:
         sys.exit(1)
+    if revision is not None and ckpt.get("code_revision") not in (None, "unknown", revision):
+        print(f"[INFO] Completed {name} matches source tiles (git revision {ckpt.get('code_revision')} -> {revision}).", file=sys.stderr)
     rows = json.loads(hist.read_text())
     max_ep = max((int(r.get("epoch", 0)) for r in rows if isinstance(r, dict)), default=0)
 except Exception:
     sys.exit(1)
 sys.exit(0 if max_ep >= target_ep else 1)
+EOF
+}
+
+stats_are_calibrated() {
+    local rname="$1"
+    [ "$FORCE_RETRAIN" = "1" ] && return 1
+    "$PYTHON" - "$OUT_DIR" "$rname" "$TILES_DIR" <<'EOF'
+import json, sys, torch
+from pathlib import Path
+from src.config import source_tiles_fingerprint
+out_dir, name, tiles_dir = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+stats = out_dir / f"{name}_stats.json"
+best = out_dir / f"best_{name}.ckpt"
+if not (stats.is_file() and best.is_file()):
+    sys.exit(1)
+try:
+    row = json.loads(stats.read_text())
+    ckpt = torch.load(best, map_location="cpu", weights_only=False)
+    fp = source_tiles_fingerprint(tiles_dir)
+    if row.get("calibrated") is not True:
+        sys.exit(1)
+    if row.get("source_tiles_fingerprint") != fp or row.get("run_name") != name:
+        sys.exit(1)
+    if int(row.get("best_epoch", -1)) != int(ckpt.get("epoch", -2)):
+        sys.exit(1)
+except Exception:
+    sys.exit(1)
+sys.exit(0)
 EOF
 }
 
@@ -374,11 +448,13 @@ import subprocess, sys, torch
 from pathlib import Path
 from src.config import source_tiles_fingerprint
 path, expected_name, expected_run = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
-ckpt = torch.load(path, map_location="cpu", weights_only=False)
-revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+try:
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+except Exception:
+    raise SystemExit(1)
 if ckpt.get("run_name") != expected_name or int(ckpt.get("run_id", -1)) != expected_run:
     raise SystemExit(1)
-if ckpt.get("code_revision") != revision or ckpt.get("source_tiles_fingerprint") != source_tiles_fingerprint(sys.argv[4]):
+if ckpt.get("source_tiles_fingerprint") != source_tiles_fingerprint(sys.argv[4]):
     raise SystemExit(1)
 EOF
         then
@@ -386,6 +462,10 @@ EOF
         else
             echo "Ignoring stale/incompatible $latest_ckpt; starting $run_name from scratch."
         fi
+    fi
+    local backup_args=()
+    if [ -n "$BACKUP_DIR" ]; then
+        backup_args=(--backup-dir "$BACKUP_DIR/checkpoints" --backup-every "$BACKUP_EVERY")
     fi
     if [ "$NGPUS" -gt 1 ]; then
         "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$NGPUS" -- "$REPO_ROOT/scripts/train_student.py" \
@@ -398,6 +478,7 @@ EOF
             --workers "$WORKERS" \
             --device "$DEVICE" \
             "${resume_args[@]}" \
+            "${backup_args[@]}" \
             "${EXTRA_TRAIN_FLAGS[@]}"
     else
         "$PYTHON" "$REPO_ROOT/scripts/train_student.py" \
@@ -410,6 +491,7 @@ EOF
             --workers "$WORKERS" \
             --device "$DEVICE" \
             "${resume_args[@]}" \
+            "${backup_args[@]}" \
             "${EXTRA_TRAIN_FLAGS[@]}"
     fi
 }
@@ -419,29 +501,49 @@ run_stage() {
     local run_name="$2"
     echo ""
     echo "=== Training $run_name (Run $run_id, $EPOCHS epochs) ==="
+    if [ "$FORCE_RETRAIN" != "1" ]; then
+        restore_run_artifacts_from_backup "$run_name"
+    fi
     if run_is_complete "$run_name"; then
-        echo "$run_name already completed >= $EPOCHS epochs; skipping."
+        echo "$run_name already completed >= $EPOCHS epochs; skipping training."
     else
         launch_train "$run_id"
+    fi
+    if ! stats_are_calibrated "$run_name"; then
+        echo "=== Calibrating Source-Val Stats for $run_name (--stats-only) ==="
+        "$PYTHON" "$REPO_ROOT/scripts/calibrate_and_eval.py" \
+            --checkpoint "$OUT_DIR/best_${run_name}.ckpt" \
+            --tiles-dir "$TILES_DIR" \
+            --device "$DEVICE" \
+            --batch-size "$BATCH" \
+            --stats-only \
+            --out-run-stats "$OUT_DIR/${run_name}_stats.json" \
+            "${EXTRA_CAL_FLAGS[@]}"
     fi
     backup_file "$OUT_DIR/best_${run_name}.ckpt" "checkpoints"
     backup_file "$OUT_DIR/${run_name}_stats.json" "checkpoints"
     backup_file "$OUT_DIR/${run_name}_history.json" "checkpoints"
 }
 
-# Assignment-II trained comparison: baseline, static-query upgrade bundle, full model.
-run_stage 1 "run1_vanilla"
-run_stage 2 "run2_ablate_static_query"
-run_stage 3 "run3_full"
+for rid in $RUNS; do
+    case "$rid" in
+        1) run_stage 1 "run1_vanilla" ;;
+        2) run_stage 2 "run2_ablate_static_query" ;;
+        3) run_stage 3 "run3_full" ;;
+        *) echo "ERROR: Unsupported run id in --runs: $rid (expected subset of '1 2 3')" >&2; exit 2 ;;
+    esac
+done
 
 # 6. Winner Selection + Source-Val Threshold Calibration + Standalone Parity Verification
 echo ""
 echo "=== [Step 6/8] Winner Selection, Threshold Calibration & Standalone Verify ==="
 FINAL_STAGE_SECONDS_START=$SECONDS
-WINNER_CKPT="$("$PYTHON" - "$OUT_DIR" <<'EOF'
+WINNER_CKPT="$("$PYTHON" - "$OUT_DIR" "$TILES_DIR" "$ALLOW_UNVERIFIED" <<'EOF'
 import json, sys
 from pathlib import Path
-out_dir = Path(sys.argv[1])
+from src.config import source_tiles_fingerprint
+out_dir, tiles_dir, allow_unv = Path(sys.argv[1]), Path(sys.argv[2]), (sys.argv[3] == "1")
+fp = source_tiles_fingerprint(tiles_dir) if (tiles_dir / "manifest.json").is_file() else None
 cands = [
     (out_dir / "run1_vanilla_stats.json", out_dir / "best_run1_vanilla.ckpt"),
     (out_dir / "run2_ablate_static_query_stats.json", out_dir / "best_run2_ablate_static_query.ckpt"),
@@ -453,11 +555,13 @@ for sp, cp in cands:
         row = json.loads(sp.read_text())
         if row.get("run_name") != cp.name.removeprefix("best_").removesuffix(".ckpt"):
             continue
+        if (not allow_unv) and fp is not None and row.get("source_tiles_fingerprint") != fp:
+            continue
         u = float(row["val_metrics"]["utility_joint"])
         if u > best_u:
             best_u, best_c = u, str(cp)
 if best_c is None:
-    raise SystemExit("No complete Run 1/2/3 summaries are available for winner selection.")
+    raise SystemExit("No complete Run 1/2/3 summaries matching the prepared tiles are available for winner selection.")
 print(best_c)
 EOF
 )"
@@ -475,17 +579,22 @@ echo "Selected Winner Checkpoint: $WINNER_CKPT"
 
 "$PYTHON" "$REPO_ROOT/scripts/export_step4_winner.py" --verify-only --out-dir "$OUT_DIR"
 
-# 7. Plot All Quantitative & Ablation Curves
+# 7. Plot All Quantitative & Ablation Curves (clean stale plots first)
 echo ""
 echo "=== [Step 7/8] Generating Plots ==="
+mkdir -p "$RESULTS_DIR/plots"
+find "$RESULTS_DIR/plots" -maxdepth 1 -type f ! -name '.gitkeep' -delete
+PLOT_RUN_ARGS=()
+for pf in \
+    "$OUT_DIR/run0_asgt1_stats.json" \
+    "$OUT_DIR/run1_vanilla_history.json" "$OUT_DIR/run1_vanilla_stats.json" \
+    "$OUT_DIR/run2_ablate_static_query_history.json" "$OUT_DIR/run2_ablate_static_query_stats.json" \
+    "$OUT_DIR/run3_full_history.json" "$OUT_DIR/run3_full_stats.json"
+do
+    [ -f "$pf" ] && PLOT_RUN_ARGS+=("$pf")
+done
 "$PYTHON" "$REPO_ROOT/scripts/plot_results.py" \
-    --runs \
-        "$OUT_DIR/run1_vanilla_history.json" \
-        "$OUT_DIR/run1_vanilla_stats.json" \
-        "$OUT_DIR/run2_ablate_static_query_history.json" \
-        "$OUT_DIR/run2_ablate_static_query_stats.json" \
-        "$OUT_DIR/run3_full_history.json" \
-        "$OUT_DIR/run3_full_stats.json" \
+    --runs "${PLOT_RUN_ARGS[@]}" \
     --threshold-data "$STATS_DIR/semantic_stats.json" "$STATS_DIR/instance_stats.json" \
     --class-data "$STATS_DIR/semantic_stats.json" "$STATS_DIR/instance_stats.json" \
     --out "$RESULTS_DIR/plots"
@@ -494,6 +603,9 @@ echo "=== [Step 7/8] Generating Plots ==="
 echo ""
 echo "=== [Step 8/8] Running Standalone DSLR Inference & Grad-CAM ==="
 if [ "$RUN_DSLR_INFERENCE" = "1" ]; then
+mkdir -p "$RESULTS_DIR/semantic" "$RESULTS_DIR/instance"
+find "$RESULTS_DIR/semantic" -maxdepth 1 -type f ! -name '.gitkeep' -delete
+find "$RESULTS_DIR/instance" -maxdepth 1 -type f ! -name '.gitkeep' -delete
 EXTRA_INF_ARGS=()
 [ -n "$CROP_SIZE" ] && EXTRA_INF_ARGS+=(--tile-size "$CROP_SIZE" --stride "$(( CROP_SIZE * 3 / 4 ))")
 EXTRA_INST_ARGS=()
@@ -511,21 +623,33 @@ fi
 echo ""
 echo "Calibration, export verification, plotting, and DSLR inference elapsed: $((SECONDS - FINAL_STAGE_SECONDS_START)) seconds."
 echo "=== Packaging Final Deliverables Archive ==="
-tar -czvf "$ARCHIVE_PATH" \
-    "$OUT_DIR"/best_*.ckpt \
+PKG_ITEMS=()
+for cand in \
+    "$OUT_DIR"/best_run*.ckpt \
+    "$OUT_DIR"/best_semantic.ckpt \
+    "$OUT_DIR"/best_instance.ckpt \
     "$OUT_DIR"/*_stats.json \
     "$OUT_DIR"/*_history.json \
     "$STATS_DIR/semantic_stats.json" \
     "$STATS_DIR/instance_stats.json" \
     "$RESULTS_DIR"
+do
+    [ -e "$cand" ] && PKG_ITEMS+=("$cand")
+done
+ARCHIVE_TMP="${ARCHIVE_PATH}.tmp"
+tar -czvf "$ARCHIVE_TMP" "${PKG_ITEMS[@]}"
+mv -f "$ARCHIVE_TMP" "$ARCHIVE_PATH"
 
 if [ -n "$BACKUP_DIR" ]; then
     backup_file "$OUT_DIR/best_semantic.ckpt" "checkpoints"
     backup_file "$OUT_DIR/best_instance.ckpt" "checkpoints"
+    for ritem in "$OUT_DIR"/best_run*.ckpt "$OUT_DIR"/*_stats.json "$OUT_DIR"/*_history.json; do
+        [ -e "$ritem" ] && backup_file "$ritem" "checkpoints"
+    done
     backup_file "$STATS_DIR/semantic_stats.json"
     backup_file "$STATS_DIR/instance_stats.json"
     backup_file "$RESULTS_DIR"
-    cp -f "$ARCHIVE_PATH" "$BACKUP_DIR/"
+    backup_file "$ARCHIVE_PATH"
     echo "Backed up final deliverables to Home: $BACKUP_DIR"
 fi
 
