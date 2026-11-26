@@ -381,12 +381,14 @@ class DualBranchMaskedCrossAttention(nn.Module):
     @staticmethod
     def _attend(q_h, k_h, v_h, allow):
         B, H, Q, Dh = q_h.shape
-        scores = torch.matmul(q_h.float(), k_h.float().transpose(-2, -1)) * (Dh ** -0.5)
-        if allow is not None:
-            has_any = allow.any(dim=-1, keepdim=True)
-            safe = torch.where(has_any, allow, torch.ones_like(allow))
-            scores = scores.masked_fill(~safe.unsqueeze(1), -1e9)
-        return torch.matmul(F.softmax(scores, dim=-1).to(v_h.dtype), v_h).transpose(1, 2).contiguous().view(B, Q, H * Dh)
+        with torch.amp.autocast(q_h.device.type, enabled=False):
+            scores = torch.matmul(q_h.float(), k_h.float().transpose(-2, -1)) * (Dh ** -0.5)
+            if allow is not None:
+                has_any = allow.any(dim=-1, keepdim=True)
+                safe = torch.where(has_any, allow, torch.ones_like(allow))
+                scores = scores.masked_fill(~safe.unsqueeze(1), -1e9)
+            attn = F.softmax(scores, dim=-1).to(v_h.dtype)
+        return torch.matmul(attn, v_h).transpose(1, 2).contiguous().view(B, Q, H * Dh)
 
     def forward(self, query, query_pos, key_feats, val_feats, allow_tight=None, allow_halo=None):
         B, Q, _ = query.shape

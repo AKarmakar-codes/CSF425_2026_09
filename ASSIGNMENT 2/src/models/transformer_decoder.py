@@ -55,17 +55,18 @@ class DualBranchMaskedCrossAttention(nn.Module):
         v_heads: torch.Tensor,
         allow_bool_flat: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        """Compute scaled dot-product attention in fp32 stability with empty-row fallback."""
+        """Compute scaled dot-product attention in true fp32 stability (bypassing AMP fp16 downcast)."""
         B, H, Q, D_h = q_heads.shape
-        scores = torch.matmul(q_heads.float(), k_heads.float().transpose(-2, -1)) * (D_h ** -0.5)
+        with torch.amp.autocast(q_heads.device.type, enabled=False):
+            scores = torch.matmul(q_heads.float(), k_heads.float().transpose(-2, -1)) * (D_h ** -0.5)
 
-        if allow_bool_flat is not None:
-            # allow_bool_flat: (B, Q, HW) True where token is permitted
-            has_any = allow_bool_flat.any(dim=-1, keepdim=True)
-            safe_allow = torch.where(has_any, allow_bool_flat, torch.ones_like(allow_bool_flat))
-            scores = scores.masked_fill(~safe_allow.unsqueeze(1), -1e9)
+            if allow_bool_flat is not None:
+                # allow_bool_flat: (B, Q, HW) True where token is permitted
+                has_any = allow_bool_flat.any(dim=-1, keepdim=True)
+                safe_allow = torch.where(has_any, allow_bool_flat, torch.ones_like(allow_bool_flat))
+                scores = scores.masked_fill(~safe_allow.unsqueeze(1), -1e9)
 
-        attn = F.softmax(scores, dim=-1).to(v_heads.dtype)
+            attn = F.softmax(scores, dim=-1).to(v_heads.dtype)
         out = torch.matmul(attn, v_heads).transpose(1, 2).contiguous().view(B, Q, H * D_h)
         return out
 
