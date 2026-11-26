@@ -1,1 +1,1 @@
-"""Evaluation package for Assignment II."""
+"""Source validation and offline teacher pseudo-reference evaluation metrics."""

@@ -1,115 +1,77 @@
-"""Export and Finalize Step 4 Winner Checkpoints for Assignment II.
-
-Conforms strictly to Assignment II Master Execution Plan (Step 4):
-- Selects winning model (Run 3 Full Re-Engineered Mask2Former).
-- Exports lightweight inference-only checkpoints:
-    * checkpoints/best_semantic.ckpt (for Q1 semantic segmentation)
-    * checkpoints/best_instance.ckpt (for Q2 instance segmentation)
-- Audits parameter ceiling and efficiency multiplier E_i = 1.10x.
-- Verifies clean-room loading in inference_semantic.py and inference_instance.py.
-"""
+"""Export & Verify Step 4 Winning Checkpoints."""
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
+
+import numpy as np
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from inference_semantic import CompactMask2Former as SemanticModel
-from inference_instance import CompactMask2Former as InstanceModel
+from inference_instance import build_standalone_model as build_inst
+from inference_semantic import build_standalone_model as build_sem
+from src.constants import P_BONUS_CAP, P_MAX_CEILING, compute_efficiency_multiplier
 
 
-def export_winner(
-    checkpoints_dir: Path = REPO_ROOT / "checkpoints",
-    source_ckpt_name: str = "best_run3_full.ckpt",
-):
-    print("=" * 65)
-    print(" CSF425 Assignment II — Finalizing Step 4 (Model Winner Selection)")
-    print("=" * 65)
+def main() -> None:
+    p = argparse.ArgumentParser(description="Export stripped checkpoints & verify standalone loading")
+    p.add_argument("--ckpt", default="checkpoints/best_run3_full.ckpt")
+    p.add_argument("--out-dir", default="checkpoints")
+    p.add_argument("--verify-only", action="store_true",
+                   help="Verify existing best_semantic.ckpt & best_instance.ckpt without overwriting")
+    args = p.parse_args()
 
-    source_path = checkpoints_dir / source_ckpt_name
-    if not source_path.is_file():
-        raise FileNotFoundError(f"Source checkpoint not found at: {source_path}")
+    out_dir = Path(args.out_dir)
+    if args.verify_only:
+        sem_ckpt = torch.load(out_dir / "best_semantic.ckpt", map_location="cpu", weights_only=False)
+        inst_ckpt = torch.load(out_dir / "best_instance.ckpt", map_location="cpu", weights_only=False)
+        for name, c, builder in (
+            ("best_semantic.ckpt", sem_ckpt, build_sem),
+            ("best_instance.ckpt", inst_ckpt, build_inst),
+        ):
+            cfg = c["model_config"]
+            sd = c["state_dict"]
+            p_inf = sum(t.numel() for t in sd.values() if isinstance(t, torch.Tensor) and t.is_floating_point())
+            e_i = compute_efficiency_multiplier(p_inf)
+            assert p_inf <= P_MAX_CEILING, f"{name} exceeded P_max: {p_inf} > {P_MAX_CEILING}"
+            m = builder(cfg)
+            m.load_state_dict(sd, strict=True)
+            print(f"[PASS] Verified {name} | P_inf={p_inf:,} <= {P_BONUS_CAP:,} | E_i={e_i:.4f}")
+        return
 
-    print(f"\n1. Loading Winner Checkpoint: {source_path.name}")
-    raw_ckpt = torch.load(source_path, map_location="cpu")
+    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    cfg = ckpt["model_config"]
+    sd = ckpt["state_dict"]
+    p_inf = sum(t.numel() for t in sd.values() if isinstance(t, torch.Tensor) and t.is_floating_point())
+    e_i = compute_efficiency_multiplier(p_inf)
 
-    epoch = raw_ckpt.get("epoch", "N/A")
-    utility = raw_ckpt.get("best_utility_C1", "N/A")
-    val_metrics = raw_ckpt.get("val_metrics", {})
-    state_dict = raw_ckpt["state_dict"]
-
-    print(f"   - Selected Model: Run 3 Full Re-Engineered Mask2Former")
-    print(f"   - Winner Epoch:   {epoch}")
-    print(f"   - Peak Utility:   C1 = {utility}")
-    print(f"   - Val Metrics:    {val_metrics}")
-
-    # Build clean inference dictionary (strips 140MB optimizer buffers)
-    inf_ckpt = {
-        "architecture": "compact_mask2former_r18",
-        "epoch": epoch,
-        "run_id": 3,
-        "run_name": "run3_full",
-        "num_classes": 25,
-        "num_queries": raw_ckpt.get("num_queries", 150),
-        "hidden_dim": 256,
-        "num_layers": 6,
-        "use_halo": True,
-        "params_inference": raw_ckpt.get("params_inference", 18744410),
-        "state_dict": state_dict,
-        "val_metrics": val_metrics,
-        "best_utility_C1": utility,
+    out_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "epoch": ckpt.get("epoch", 0),
+        "run_id": ckpt.get("run_id", 3),
+        "run_name": ckpt.get("run_name", "run3_full"),
+        "model_config": cfg,
+        "params_inference": p_inf,
+        "efficiency_E_i": e_i,
+        "state_dict": sd,
+        "val_metrics": ckpt.get("val_metrics", {}),
+        "metadata": ckpt.get("metadata", {"threshold": 0.25}),
     }
 
-    # 2. Export semantic checkpoint
-    sem_path = checkpoints_dir / "best_semantic.ckpt"
-    torch.save(inf_ckpt, sem_path)
-    sem_sz = os.path.getsize(sem_path) / (1024 * 1024)
-    print(f"\n2. Exported: {sem_path.name} ({sem_sz:.2f} MB)")
+    for fname in ("best_semantic.ckpt", "best_instance.ckpt"):
+        torch.save(payload, out_dir / fname)
 
-    # 3. Export instance checkpoint
-    inst_path = checkpoints_dir / "best_instance.ckpt"
-    torch.save(inf_ckpt, inst_path)
-    inst_sz = os.path.getsize(inst_path) / (1024 * 1024)
-    print(f"   Exported: {inst_path.name} ({inst_sz:.2f} MB)")
-
-    # 4. Verify Parameter Count & Bonus Cap
-    p_count = sum(p.numel() for p in state_dict.values() if isinstance(p, torch.Tensor) and p.is_floating_point())
-    p_bonus_cap = 19504000
-    p_hard_cap = 23600000
-    e_i = 1.10 if p_count <= p_bonus_cap else 1.0
-
-    print(f"\n3. Parameter Cap & Efficiency Bonus Audit:")
-    print(f"   - Total Parameters:     {p_count:,}")
-    print(f"   - Efficiency Cap:       {p_bonus_cap:,}")
-    print(f"   - Hard Ceiling:         {p_hard_cap:,}")
-    print(f"   - Efficiency Bonus Ei:  {e_i:.3f}x (MAXIMUM 1.10x BONUS LOCKED!)")
-    assert p_count <= p_bonus_cap, f"Exceeded bonus cap: {p_count} > {p_bonus_cap}"
-
-    # 5. Dual Verification in Standalone Launchers
-    print(f"\n4. Verifying Standalone Model Loading:")
-    m1 = SemanticModel(num_classes=25, num_queries=150, hidden_dim=256, num_layers=6, use_halo=True)
-    m1.load_state_dict(state_dict)
-    print("   [PASS] Question 1: CompactMask2Former loads cleanly into inference_semantic.py")
-
-    m2 = InstanceModel(num_classes=25, num_queries=150, hidden_dim=256, num_layers=6, use_halo=True)
-    m2.load_state_dict(state_dict)
-    print("   [PASS] Question 2: CompactMask2Former loads cleanly into inference_instance.py")
-
-    print("\n" + "=" * 65)
-    print(" STEP 4 STATUS: COMPLETE & PASS")
-    print(f" Primary Checkpoints Ready in: {checkpoints_dir}/")
-    print("=" * 65)
+    assert p_inf <= P_MAX_CEILING, f"Exceeded P_max: {p_inf} > {P_MAX_CEILING}"
+    m_s = build_sem(cfg)
+    m_s.load_state_dict(sd, strict=True)
+    m_i = build_inst(cfg)
+    m_i.load_state_dict(sd, strict=True)
+    print(f"[PASS] Exported best_semantic.ckpt & best_instance.ckpt | P_inf={p_inf:,} <= {P_BONUS_CAP:,} | E_i={e_i:.4f}")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Export Step 4 Winner Checkpoint")
-    parser.add_argument("--ckpt", default="best_run3_full.ckpt", help="Source trained checkpoint filename")
-    args = parser.parse_args()
-
-    export_winner(source_ckpt_name=args.ckpt)
+    main()

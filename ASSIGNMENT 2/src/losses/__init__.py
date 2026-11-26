@@ -1,5 +1,5 @@
-"""Loss functions for Assignment II."""
-from src.losses.seesaw_loss import SeesawLoss
-from src.losses.boundary_loss import LaplacianBoundaryLoss
+"""Classification and boundary loss functions for PCB-Mask2Former-v2."""
+from src.losses.seesaw_loss import DecoupledClassificationLoss, SeesawLoss
+from src.losses.boundary_loss import LocalizedLaplacianBoundaryLoss
 
-__all__ = ["SeesawLoss", "LaplacianBoundaryLoss"]
+__all__ = ["DecoupledClassificationLoss", "SeesawLoss", "LocalizedLaplacianBoundaryLoss"]

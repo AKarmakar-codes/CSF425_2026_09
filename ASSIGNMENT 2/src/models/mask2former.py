@@ -1,70 +1,93 @@
-"""Compact Re-Engineered Mask2Former Architecture for Q1 (Semantic) & Q2 (Instance).
+"""Unified Compact Re-Engineered Mask2Former Model (`PCB-Mask2Former-v2`).
 
-Conforms strictly to Assignment II Master Execution Plan (Architecture & Model Budget):
-- Backbone: ResNet-18 (~11.2M params).
-- Pixel Decoder: FPN multi-scale fusion with 1/4-scale mask features (~2.4M params).
-- Transformer Decoder: 6-layer Halo-Dilated Masked Attention with Q=150 queries (~4.9M params).
-- Total Parameters: ~18.74M <= 19.504M (Bonus cap, E_i = 1.10x multiplier).
-- Unified Checkpoint: Generates both Q1 semantic masks and Q2 instance masks.
+Supports both Question 1 (25-class semantic segmentation) and Question 2 (instance
+segmentation) from a single checkpoint at 14,393,720 params <= 19.504M (E_i = 1.1000x).
 """
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
+
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.models.backbone import ResNet18Backbone
-from src.models.pixel_decoder import FPNPixelDecoder
-from src.models.transformer_decoder import HaloMaskedTransformerDecoder
 from src.constants import NUM_CLASSES
+from src.models.backbone import build_backbone
+from src.models.pixel_decoder import build_pixel_decoder
+from src.models.transformer_decoder import HaloMaskedTransformerDecoder
 
 
 class CompactMask2Former(nn.Module):
-    """Unified compact Mask2Former supporting both Semantic (Q1) and Instance (Q2) PCB segmentation."""
+    """Unified Compact Mask2Former for PCB Zero-Shot Semantic & Instance Segmentation."""
 
     def __init__(
         self,
         num_classes: int = NUM_CLASSES,
-        num_queries: int = 150,
-        hidden_dim: int = 256,
+        num_queries: int = 200,
+        hidden_dim: int = 192,
         num_layers: int = 6,
+        dim_feedforward: int = 768,
+        backbone_name: str = "convnext_pico",
+        pixel_decoder_type: str = "bifpn_context",
         pretrained_backbone: bool = True,
+        use_detail_stem: bool = True,
         use_halo: bool = True,
+        use_two_stage: bool = True,
     ):
         super().__init__()
         self.num_classes = num_classes
         self.num_queries = num_queries
         self.hidden_dim = hidden_dim
+        self.num_layers = num_layers
+        self.dim_feedforward = dim_feedforward
+        self.backbone_name = backbone_name
+        self.pixel_decoder_type = pixel_decoder_type
+        self.use_detail_stem = use_detail_stem
+        self.use_halo = use_halo
+        self.use_two_stage = use_two_stage
 
-        # 1. Backbone: ResNet-18
-        self.backbone = ResNet18Backbone(pretrained=pretrained_backbone)
-
-        # 2. Pixel Decoder: FPN
-        self.pixel_decoder = FPNPixelDecoder(
+        self.backbone = build_backbone(
+            name=backbone_name,
+            pretrained=pretrained_backbone,
+            use_detail_stem=use_detail_stem,
+        )
+        self.pixel_decoder = build_pixel_decoder(
+            pixel_decoder_type=pixel_decoder_type,
             in_channels=self.backbone.out_channels,
             hidden_dim=hidden_dim,
             mask_dim=hidden_dim,
         )
-
-        # 3. Transformer Decoder: Halo-Dilated Masked Attention
+        nheads = 8 if hidden_dim % 8 == 0 else 4
         self.transformer_decoder = HaloMaskedTransformerDecoder(
             num_classes=num_classes,
             num_queries=num_queries,
             d_model=hidden_dim,
-            nheads=8,
+            nheads=nheads,
             num_layers=num_layers,
-            dim_feedforward=512,
-            halo_kernel=5,
+            dim_feedforward=dim_feedforward,
             use_halo=use_halo,
+            use_two_stage=use_two_stage,
         )
 
+    def get_config(self) -> Dict[str, Any]:
+        return {
+            "architecture": "pcb_mask2former_v2",
+            "backbone_name": self.backbone_name,
+            "pixel_decoder_type": self.pixel_decoder_type,
+            "num_classes": self.num_classes,
+            "num_queries": self.num_queries,
+            "hidden_dim": self.hidden_dim,
+            "num_layers": self.num_layers,
+            "dim_feedforward": self.dim_feedforward,
+            "use_detail_stem": self.use_detail_stem,
+            "use_halo": self.use_halo,
+            "use_two_stage": self.use_two_stage,
+        }
+
     def count_parameters(self) -> Dict[str, int]:
-        """Count total, inference, and trainable parameters."""
         total = sum(p.numel() for p in self.parameters())
         trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        # All weights in this architecture are active at inference
         return {
             "params_total": total,
             "params_inference": total,
@@ -72,111 +95,111 @@ class CompactMask2Former(nn.Module):
         }
 
     def forward(self, images: torch.Tensor) -> List[Dict[str, torch.Tensor]]:
-        """Forward pass.
-        
-        Args:
-            images: (B, 3, H, W) normalized image tensor.
-            
-        Returns:
-            List of 6 prediction dicts (one per decoder layer for auxiliary Hungarian loss).
-            Each has:
-            - 'pred_logits': (B, Q, num_classes + 1)
-            - 'pred_masks': (B, Q, H/4, W/4)
-        """
-        # 1. Backbone features
         features = self.backbone(images)
-
-        # 2. Pixel decoder features
         mask_features, multi_scale_features = self.pixel_decoder(features)
+        return self.transformer_decoder(mask_features, multi_scale_features)
 
-        # 3. Transformer decoder queries
-        outputs = self.transformer_decoder(mask_features, multi_scale_features)
-        return outputs
+    @staticmethod
+    def semantic_probs_from_outputs(
+        pred_logits: torch.Tensor,
+        pred_masks: torch.Tensor,
+        out_hw: Tuple[int, int],
+    ) -> torch.Tensor:
+        """Compute calibrated [0, 1]-bounded 25-class pixel scores from Mask2Former outputs.
+
+        Mask2Former semantic aggregation S_c = sum_q P_q(c) * sigma(M_q). Overlapping
+        queries are normalized where their foreground sum exceeds 1.0 so scores stay
+        properly bounded in [0, 1] for threshold calibration.
+        """
+        probs = F.softmax(pred_logits.float(), dim=-1)  # (B, Q, C+1), idx 0 is no-obj
+        class_probs = probs[:, :, 1:]  # (B, Q, 25)
+        masks_up = F.interpolate(
+            pred_masks.float(), size=out_hw, mode="bilinear", align_corners=False
+        ).sigmoid()
+        sem = torch.einsum("bqc,bqhw->bchw", class_probs, masks_up)
+        fg_sum = sem.sum(dim=1, keepdim=True).clamp(min=1.0)
+        return sem / fg_sum
 
     def predict_semantic(
         self,
         images: torch.Tensor,
-        score_thresh: float = 0.50,
+        score_thresh: float = 0.25,
+        class_thresholds: Optional[Dict[int, float]] = None,
     ) -> torch.Tensor:
-        """Produce 2D semantic segmentation map (B, H, W) via weighted query probability combination.
-        
-        Formula: S_c(h, w) = sum_{q=1}^Q P_q(c) * sigma(M_q(h, w))
-        """
+        """Predict uint8/long semantic map (B, H, W) in 0..25."""
         outputs = self.forward(images)
-        final_out = outputs[-1]
-
-        logits = final_out["pred_logits"]  # (B, Q, C + 1)
-        masks = final_out["pred_masks"]    # (B, Q, H/4, W/4)
-
-        B, _, H4, W4 = masks.shape
+        final = outputs[-1]
         H, W = images.shape[-2:]
-
-        # Softmax over classes (excluding class 0 no-object)
-        probs = F.softmax(logits, dim=-1)  # (B, Q, C + 1)
-        class_probs = probs[:, :, 1:]      # (B, Q, C), 1..25 classes
-
-        # Sigmoid on mask logits upsampled to full resolution
-        masks_up = F.interpolate(masks, size=(H, W), mode="bilinear", align_corners=False).sigmoid()  # (B, Q, H, W)
-
-        # Semantic class probability map: S_c(h, w) = sum_q P_q(c) * M_q(h, w)
-        # einsum: (B, Q, C) x (B, Q, H, W) -> (B, C, H, W)
-        sem_probs = torch.einsum("bqc,bqhw->bchw", class_probs, masks_up)
-
-        # Assign class with max probability if exceeding score threshold
-        max_prob, max_class = sem_probs.max(dim=1)  # (B, H, W), values in 0..24
-        pred_sem = max_class + 1                    # 1-indexed (1..25)
-        pred_sem[max_prob < score_thresh] = 0        # Background 0
-
+        sem_probs = self.semantic_probs_from_outputs(final["pred_logits"], final["pred_masks"], (H, W))
+        max_prob, max_cls = sem_probs.max(dim=1)
+        pred_sem = max_cls + 1
+        if class_thresholds:
+            for cid in range(1, self.num_classes + 1):
+                t = float(class_thresholds.get(cid, score_thresh))
+                pred_sem[(pred_sem == cid) & (max_prob < t)] = 0
+        else:
+            pred_sem[max_prob < score_thresh] = 0
         return pred_sem
 
     def predict_instance(
         self,
         images: torch.Tensor,
-        score_thresh: float = 0.50,
+        score_thresh: float = 0.25,
         mask_thresh: float = 0.50,
+        class_thresholds: Optional[Dict[int, float]] = None,
     ) -> List[List[Dict[str, Any]]]:
-        """Produce discrete instance segmentation masks for Q2."""
+        """Predict scored per-instance dictionaries for Q2."""
         outputs = self.forward(images)
-        final_out = outputs[-1]
-
-        logits = final_out["pred_logits"]  # (B, Q, C + 1)
-        masks = final_out["pred_masks"]    # (B, Q, H/4, W/4)
-
-        B, _, H4, W4 = masks.shape
+        final = outputs[-1]
+        logits = final["pred_logits"].float()
+        masks = final["pred_masks"].float()
+        B = logits.shape[0]
         H, W = images.shape[-2:]
 
         probs = F.softmax(logits, dim=-1)
-        class_probs, class_ids = probs[:, :, 1:].max(dim=-1)  # (B, Q)
-        class_ids = class_ids + 1                             # 1..25
-
+        fg_scores, fg_ids = probs[:, :, 1:].max(dim=-1)  # (B, Q)
+        fg_ids = fg_ids + 1
         masks_up = F.interpolate(masks, size=(H, W), mode="bilinear", align_corners=False).sigmoid()
 
-        batch_instances = []
+        batch_out: List[List[Dict[str, Any]]] = []
         for b in range(B):
-            insts = []
+            insts: List[Dict[str, Any]] = []
             for q in range(self.num_queries):
-                score = float(class_probs[b, q].item())
-                if score < score_thresh:
+                cid = int(fg_ids[b, q].item())
+                score = float(fg_scores[b, q].item())
+                thr = float(class_thresholds.get(cid, score_thresh)) if class_thresholds else score_thresh
+                if score < thr:
                     continue
-
-                cid = int(class_ids[b, q].item())
-                bin_mask = (masks_up[b, q] > mask_thresh).cpu().numpy().astype(bool)
+                bin_mask = (masks_up[b, q] >= mask_thresh).cpu().numpy().astype(bool)
                 area = int(bin_mask.sum())
                 if area < 4:
                     continue
-
                 ys, xs = np.where(bin_mask)
-                bbox = [int(xs.min()), int(ys.min()), int(xs.max() + 1), int(ys.max() + 1)]
-                crop_mask = bin_mask[bbox[1]:bbox[3], bbox[0]:bbox[2]]
-
+                x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max() + 1), int(ys.max() + 1)
                 insts.append({
                     "category_id": cid,
                     "score": score,
-                    "bbox": bbox,
-                    "crop_mask": crop_mask,
+                    "bbox": [x1, y1, x2, y2],
+                    "crop_mask": bin_mask[y1:y2, x1:x2],
                     "area": area,
                 })
+            batch_out.append(insts)
+        return batch_out
 
-            batch_instances.append(insts)
 
-        return batch_instances
+def build_student_model(config: Optional[Dict[str, Any]] = None, **overrides: Any) -> CompactMask2Former:
+    cfg = dict(config or {})
+    cfg.update(overrides)
+    return CompactMask2Former(
+        num_classes=int(cfg.get("num_classes", NUM_CLASSES)),
+        num_queries=int(cfg.get("num_queries", 200)),
+        hidden_dim=int(cfg.get("hidden_dim", 192)),
+        num_layers=int(cfg.get("num_layers", 6)),
+        dim_feedforward=int(cfg.get("dim_feedforward", int(cfg.get("hidden_dim", 192)) * 4)),
+        backbone_name=str(cfg.get("backbone_name", "convnext_pico")),
+        pixel_decoder_type=str(cfg.get("pixel_decoder_type", "bifpn_context")),
+        pretrained_backbone=bool(cfg.get("pretrained_backbone", True)),
+        use_detail_stem=bool(cfg.get("use_detail_stem", True)),
+        use_halo=bool(cfg.get("use_halo", True)),
+        use_two_stage=bool(cfg.get("use_two_stage", True)),
+    )

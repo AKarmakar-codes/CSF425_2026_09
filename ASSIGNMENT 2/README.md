@@ -1,197 +1,89 @@
 # CS F425 Deep Learning — Assignment II (Group G09)
-## Zero-Shot PCB Segmentation: Compact Student Models vs. Teacher Pseudo-Labels
+## Zero-Shot PCB Segmentation: `PCB-Mask2Former-v2` (ConvNeXt-Pico + BiFPN-Context + Two-Stage Spatial Query Init + Dual-Branch Halo)
 
-This repository implements our zero-shot cross-dataset PCB segmentation system for **CS F425 Assignment II**. The compact student model is trained and selected strictly on labeled source-domain data (**GraphPCB** official training boards: Graph-F and Graph-W), frozen, and directly evaluated on unseen **CVL PCB DSLR** target images ($4928 \times 3280$ resolution).
+> **Current Status:** The `v2.1` architecture, data preparation, calibration, and standalone inference pipelines are implemented and verified offline (`scripts/smoke_check.py`). Checked-in `checkpoints/best_*.ckpt`, `*_stats.json`, `results/plots/*`, and `results/{semantic,instance}/*` are still pending the Kaggle GPU training, calibration, and DSLR evaluation runs documented below.
 
----
-
-## 1. Executive Summary & The Six Structural Advantages
-
-Our solution exploits six scientifically rigorous and 100% legal structural advantages explicitly permitted by the course specification:
-
-### 1. Offline Teacher Distillation on Source-Domain Data (Section 3, Page 3)
-* **Permitted Clause**: *"Students... may use this teacher on source-domain training data"* (Section 3).
-* **Implementation**: Graph-W previously had bounding boxes but no pixel masks; Graph-F had merged 8-connected components. By running our offline teacher pipeline (`scripts/offline_teacher_source.py`) on source training boards, we convert all 37 Graph-W boards into sharp instance masks and split merged passives in Graph-F. This expands our source training set from 115 to **152 official training boards** (+32% data) and aligns student boundary representations with the instructor's SAM pseudo-label style without using a single target DSLR label.
-
-### 2. Full Source Utilization ($r_i = 1.0 \le 1.5 \implies A_i = 1.0$)
-* **Permitted Clause**: Section 1 & 6 state that external data ratio $r_i \le 1.5$ incurs zero penalty ($A_i = \min(1, 1.5 / r_i) = 1.0$).
-* **Implementation**: By unlocking the 37 official Graph-W training boards alongside Graph-F's 115 boards, we train on all 152 official source boards ($r_i = 1.0$), ensuring zero external data penalty ($A_i = 1.0$) while avoiding the severe class-taxonomy mismatch of unverified third-party datasets.
-
-### 3. Resolution-Agnostic Tiled Inference with 2D Hann Window Blending
-* **Resolution Challenge**: Target DSLR images are massive ($4928 \times 3280$). Naive downsampling to $640 \times 640$ shrinks $0402$ SMD resistors ($15 \times 25$ px) to under 2 pixels.
-* **Implementation**: We perform native sliding-window inference with $1024 \times 1024$ tiles (stride 768, overlap 256). In `inference_semantic.py`, probability stitching uses a **2D cosine-tapered Hann window** $W(y, x)$, weighting the center of each tile ($1.0$) over boundary edges ($0.1$) to eliminate seam artifacts. In `inference_instance.py`, cross-tile **Mask-IoU and containment NMS** merges overlapping instance detections cleanly.
-
-### 4. The 18.5M Parameter "Sweet Spot" (Locking in the Max $1.10\times$ Multiplier)
-* **Grading Metric**:
-  $$E_i = \text{clip}\left(\sqrt{\frac{P_{\max}}{P_i}}, 1, 1.10\right), \quad P_{\max} \approx 23.6\text{M}$$
-  $$\sqrt{\frac{23.6\text{M}}{P_i}} \ge 1.10 \iff P_i \le \frac{23.6\text{M}}{1.21} \approx \mathbf{19.504\text{M}}$$
-* **Implementation**: Any model $\le 19.504\text{M}$ receives the identical, capped **$1.10\times$ multiplier**. Rather than crippling the model at $2\text{M}-10\text{M}$ parameters, our primary student model is engineered with `hidden_dim=256`, 6 transformer decoder layers, and 100 queries to sit at **$18,498,398$ parameters (18.50M)**. This maximizes representational capacity while securing the full $1.10\times$ utility bonus!
-
-### 5. Whole-Board Background Suppression in Post-Processing
-* **Grading Penalty**: Section 6 notes that *"Background pixels must contribute to false positives when your trained model hallucinates PCB components"*.
-* **Implementation**: DSLR images display PCBs placed on neutral lab/studio tables. In `inference_semantic.py` and `inference_instance.py`, a zero-parameter deterministic Otsu/color board-contour filter detects the PCB boundary and zeroes out any component predictions on the surrounding table, completely eliminating background false positives.
-
-### 6. Decoupled Class-Prior Threshold Calibration
-* **Macro-F1 Challenge**: Resistors (`R`) and capacitors (`C`) comprise 85%+ of components. A single global threshold suppresses rare tail classes (`V`, `QA`, `CR`, `CRA`, `TP`), driving their recall to zero and collapsing macro-averaged $F_1$.
-* **Implementation**: In `src/semantic/train.py`, we calibrate a 25-dimensional per-class threshold vector $\boldsymbol{\tau} = (\tau_1, \dots, \tau_{25})$ strictly on the **source validation split**. Stored directly in the checkpoint metadata, these calibrated thresholds ensure sensitive detection for rare classes without sacrificing precision on frequent classes.
+This repository defines our zero-shot cross-dataset PCB segmentation pipeline for **CS F425 Assignment II**. Once trained on the **152 official source boards** (**Graph-F** and **Graph-W**, $r_i = 1.0 \implies A_i = 1.0$), the unified compact student (`14,393,720` inference parameters, $E_i = 1.1000\times$) is threshold-calibrated strictly on source validation, frozen, and evaluated zero-shot on unseen **CVL PCB DSLR** target photographs ($4928 \times 3280$).
 
 ---
 
-## 2. Re-Engineered Mask2Former Architecture
+## 1. Unified Architecture & Re-Engineered Mechanisms
 
-Our compact student (`CompactMask2Former`) adapts the Mask2Former framework (Cheng et al., CVPR 2022) with four substantive internal mechanisms:
-
-1. **Multi-Scale Feature Pyramid Pixel Decoder**:
-   Projections from ResNet-18 stages ($C_2, C_3, C_4, C_5$) into a shared 256-dimensional space with learned softmax scale-weighting ($\boldsymbol{\alpha} = \text{softmax}(\mathbf{w})$) and GroupNorm fusion.
-2. **High-Resolution $32 \times 32$ Memory Grid**:
-   Unlike coarse $16 \times 16$ pooling, we pool pixel features to a $32 \times 32$ grid (1024 spatial tokens) augmented with 2D sine-cosine positional embeddings. This provides $4\times$ finer spatial granularity for small passives during masked attention.
-3. **Iterative Mask-Conditioned Cross-Attention (MSMA)**:
-   Decoder queries attend exclusively to foreground regions identified by the previous layer's mask predictions via binary attention masks.
-4. **Boundary-Aware Loss & Class-Balanced Hungarian Criterion**:
-   Combines Hungarian bipartite matching with:
-   $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{cls}} + \frac{2\mathcal{L}_{\text{bce}} + 2\mathcal{L}_{\text{dice}} + \lambda_{\text{bound}}\mathcal{L}_{\text{bound}}}{\max(1, N_{\text{matched}})}$$
-   where $\mathcal{L}_{\text{bound}}$ applies a spatial Laplacian filter $\nabla^2$ to penalize blurry boundaries at solder joints.
-
----
-
-## 3. Parameter Count & Compliance Audit
-
-| Module | Sub-Module | Layer Specification | Parameter Count |
-| :--- | :--- | :--- | :--- |
-| **Backbone** | ResNet-18 | Conv1, BN1, Layers 1–4 (fc removed) | 11,176,512 |
-| **Pixel Decoder** | Projections | $4 \times \text{Conv2d}(C_k, 256, 1\times 1)$ | 246,784 |
-| | Scale Fusion | Learnable weights + Conv2d(256, 256, 3x3) + GN | 590,340 |
-| **Query Embeddings** | Query Memory | Embedding(100, 256) | 25,600 |
-| **Transformer Decoder** | 6 Query Layers | Self-Attn (256, 8 heads) + Cross-Attn + FFN + LN | 6,312,960 |
-| **Heads** | Class Head | Linear(256, 26) | 6,682 |
-| | Mask MLP | Sequential(Linear(256, 256), ReLU, Linear(256, 256)) | 139,520 |
-| **TOTAL** | — | **All inference weights included** | **18,498,398 (18.50M)** |
-
-$$\text{Efficiency Multiplier: } E_i = \text{clip}\left(\sqrt{\frac{23.6 \times 10^6}{18,498,398}}, 1.0, 1.10\right) = \mathbf{1.1000}$$
-$$\text{Cap Compliance: } 18,498,398 \le 23,600,000 \quad (\mathbf{PASS})$$
+1. **Backbone (`ConvNeXtPicoBackbone` + `detail_stem`, ~8.55M params):**
+   Self-contained pure-PyTorch ConvNeXt-Pico (`depths=(2,2,6,2)`, `dims=(64,128,256,512)`, $7\times 7$ depthwise kernels, `timm` `convnext_pico.d1_in1k` init at training time only) paired with an overlapping $3\times 3$ `1/2 → 1/4` edge detail stem (`~19k` params) protecting tiny `0402` passives.
+2. **Pixel Decoder (`BiFPNContextPixelDecoder`, `C = 192`):**
+   Pure-PyTorch multi-scale fusion combining 2-layer Pre-LN global self-attention on `p5` (`1/32`, 1,024 tokens) with a bidirectional depthwise-separable BiFPN (`p5 → p4 → p3 → p2` with `detail` skip, then `p2 → p3 → p4 → p5`) and Squeeze-and-Excitation recalibration, exposing `pixel_decoder.mask_features_out` (`1/4` scale) as the differentiable Grad-CAM hook layer.
+3. **Two-Stage Spatial Query Initialization + Dual-Branch Halo Decoder (`L = 6, Q = 200, C = 192`):**
+   * **Stage 1 (`_select_two_stage_queries`):** Scores multi-scale encoder levels `[p3, p4, p5]` with CenterNet focal prior (`bias = -4.595`), promotes $3\times 3$ local spatial peaks to prevent large ICs from saturating `topk`, and seeds `200` DINO-style mixed queries supervised by scale-routed CenterNet Gaussian focal loss (`loss_enc`).
+   * **Stage 2 (`Mask2FormerDecoderLayer`):** Predicts image-conditioned $M_0$ before Layer 0 and refines coarse-to-fine (`[1/32 → 1/16 → 1/8] × 2`) in Pre-LN order (`Masked Cross-Attn → Self-Attn → FFN`) with fp32 softmax stability and empty-row unblocking (`safe_allow`). When `use_halo=True`, tight un-dilated masks drive segmentation updates while a gated shared-K/V halo branch (`scale_halo_kernels = (3, 3, 1)`) reads nearby silkscreen cues (`U`/`IC`, `SW`/`S`, `R`/`C`) for `class_head`.
+4. **Decoupled Long-Tail & Sharp-Boundary Supervision:**
+   * **Foreground-Only Seesaw Loss (`seesaw_fg`):** Keeps `no-object` (class `0`) out of Seesaw class counts with fixed `weight_no_obj = 0.1` while balancing rare foreground classes `1..25`.
+   * **Area-Preserving `1/4` Target Extraction + PointRend (`K = 12,544`) + Multi-Scale (`1/4` + `1/8`) Localized Laplacian Boundary Loss:** Recovers sub-block and `0.50x`-scaled tiny passives during `1024 -> 256` downsampling, deterministically injects tiny-object coordinates (`<= 64 px` at `1/4`) into PointRend sampling, and computes `1/4` + `1/8` Laplacian gradient alignment within local per-instance ROIs (`IGNORE_ID = 255` masked out).
+5. **Single-Source YAML Config & Zero-Shot Enforcement (`src/config.py` + `config.yml`):**
+   * Data prep, training, calibration, and `build_repeat_factor_sampler` read defaults dynamically from `config.yml`; `validate_source_only_tiles` rejects non-source domains, `r_i > 1.5`, or physical-board split overlap before training or calibration begins. High-token `p4`/`p3` decoder layers use gradient checkpointing during training to bound `1024×1024` activation memory.
 
 ---
 
-## 4. Controlled Ablation Matrix
+## 2. Parameter Budget & Controlled Ablation Matrix
 
-As required by Section 4(c) and 5(a), we evaluate three matched-seed candidates under identical data splits and source validation protocols:
+| Run ID | Variant | Inference Params ($P_i$) | Ceiling (`23.6M`) | Efficiency ($E_i$) | Role |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **Run 0** | Ported Assignment-I (`YOLOv8s-seg`) | `11,799,771` | Pass | `1.1000×` | Mandatory Asgt-I baseline |
+| **Run 1** | Static Query Vanilla (`--no-two-stage --no-halo --no-pointrend --cls-loss ce`) | `13,868,377` | Pass | `1.1000×` | Vanilla Mask2Former baseline |
+| **Run 2** | Static Query Re-Engineered Bundle (`--no-two-stage`) | `14,313,055` | Pass | `1.1000×` | Combined upgrades without Two-Stage / `loss_enc` (pair with `--with-single-factor` for E2 single-factor runs) |
+| **Run 3** | **Full `PCB-Mask2Former-v2` (Winner)** | **`14,393,720`** | **Pass (`~9.2M` buffer)** | **`1.1000×`** | **Deployed unified Q1+Q2 student (`+Two-Stage & loss_enc`)** |
 
-| Candidate ID | Architecture Variant | Params | Masked Attn | Dim ($d$) | Layers | Target $E_i$ |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Candidate 1 (Primary)** | Full Masked-Attention (Sweet Spot) | **18.50M** | **Yes** | 256 | 6 | **1.1000** |
-| **Candidate 2 (Ablation)** | Unmasked Cross-Attention | 18.50M | No | 256 | 6 | 1.1000 |
-| **Candidate 3 (Compact)** | Compact Width-128 Variant | 13.08M | Yes | 128 | 6 | 1.1000 |
-| *Baseline (Asgt 1)* | YOLOv8m-seg (Assignment I baseline) | 27.25M | N/A | — | — | *Disqualified (>23.6M)* |
+*Efficiency multiplier per official PDF Section 6 formula:* $E_i = \text{clip}\!\left(\sqrt{23{,}600{,}000 / 14{,}393{,}720},\, 1,\, 1.10\right) = \mathbf{1.1000}$.
 
 ---
 
-## 5. Quick-Start & HPC Execution Guide
+## 3. Execution Guide (Clean-Room Setup, Training, Calibration & Inference)
 
-### 5.1 Environment Setup
+### 3.1 Environment & Preflight Smoke Check
 ```bash
-# Create and activate virtual environment
-python -m venv venv
-source venv/bin/activate
+python3 -m venv venv && source venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
+python3 scripts/smoke_check.py
 ```
+`smoke_check.py` verifies exact parameter count (`14,393,720`), `IGNORE_ID=255` handling, finite gradients across `pixel_decoder.mask_features_out`, and `strict=True` output parity across `inference_semantic.py` and `inference_instance.py`.
 
-### 5.2 Preflight Smoke Check
-Verify model instantiation, parameter counts, Hungarian loss, backward gradients, and strict checkpoint loading in standalone inference scripts:
+### 3.2 Source Data Preparation (`Handoff Folder` + `GraphPCB`)
 ```bash
-python scripts/smoke_check.py
+bash scripts/run_step1_kaggle.sh [--graphpcb /path/to/GraphPCB]
 ```
-Expected output:
-```json
-{
-  "status": "PASS",
-  "full_model_params": 18498398,
-  "efficiency_multiplier_achieved": 1.1,
-  "standalone_checkpoints": "semantic and instance strict-load passed successfully"
-}
-```
+Executes `src/semantic/prepare_source.py` (auto-discovering `GraphPCB` across `--graphpcb`, `$GRAPHPCB_DIR`, `data/GraphPCB`, `/kaggle/input/**`, or `~/.cache/kagglehub/**`, or failing clearly if absent) to build `data/prepared_tiles_v2` (`1024×1024` tiles, `256px` overlap, Graph-F watershed splitting with `1px` `ignore=255` seams, Graph-W SAM QC masks with `ignore_bbox_map.png` explicitly applied so all flagged/ignored regions become `semantic=255` and `instance_id=0`, and a physical-board stratified split covering `23/25` classes in val without board leakage — `CRA` and `V` each occur in only one physical board group and stay in train).
 
-### 5.3 Source Data Preparation
-Extract source tiles ($1024 \times 1024$, stride $768$) with physical board-group splitting:
+### 3.3 Controlled Ablations, Calibration & Plotting
 ```bash
-python src/semantic/prepare_source.py \
-  --source data/GraphPCB \
-  --out data/prepared_tiles \
-  --seed 42 \
-  --tile 1024 \
-  --overlap 256
-```
+# Optional Gate: 4-tile micro-batch overfit check (batch_size=min(4, --batch-size), default 2 -> 2 batches/epoch, 75 epochs)
+python3 scripts/train_student.py --sanity-overfit --tiles-dir data/prepared_tiles_v2
 
-### 5.4 Offline Teacher Distillation (Optional Refinement)
-Run the permitted offline teacher to generate SAM instance masks for Graph-W and separate touching passives:
-```bash
-python scripts/offline_teacher_source.py \
-  --source data/GraphPCB \
-  --out data/distilled_source
+# Full Run 0 + Runs 1..3 Suite (fails loudly if Run 0 weights missing unless --allow-skip-run0), Source-Val Calibration, Winner Export & Plots
+bash scripts/run_ablation.sh --tiles-dir data/prepared_tiles_v2 --epochs 80
 ```
+Outputs:
+- Winner checkpoints with source-calibrated global and shrinkage-smoothed per-class thresholds: `checkpoints/best_semantic.ckpt` & `checkpoints/best_instance.ckpt`
+- Measured validation metrics & threshold sweeps: `semantic_stats.json` & `instance_stats.json`
+- Measured charts: `results/plots/{loss_curves,validation_metrics,threshold_sweeps,class_metrics,ablation_tradeoff}.png`
 
-### 5.5 Run Ablations & Promote Best Checkpoint
-Run the 3-way ablation suite on your GPU:
-```bash
-bash scripts/run_ablation.sh data/prepared_tiles results/ablation 60 cuda:0 true
-```
-This automatically ranks candidates using source validation macro-$F_1$ and copies the winning checkpoints to:
-- `checkpoints/best_semantic.ckpt`
-- `checkpoints/best_instance.ckpt`
+### 3.4 Standalone Zero-Shot DSLR Inference & Grad-CAM (`Zero src/ Imports`)
+Both inference pipelines use only `torch`, `numpy`, `cv2`, and `PIL` with `1024×1024` sliding windows (`stride=768`), deterministic studio-table suppression (`detect_board_mask`), and differentiable Grad-CAM on `pixel_decoder.mask_features_out`:
 
-### 5.6 Plot Evidence Curves
-Generate all 5 publication-ready ablation charts in `results/plots/`:
 ```bash
-python scripts/plot_results.py \
-  --runs results/ablation/full_masked_q100_h256_l6 \
-         results/ablation/ablate_unmasked_q100_h256_l6 \
-         results/ablation/compact_q100_h128_l6 \
-  --out results/plots
+# Question 1: Semantic Segmentation (2D Hann blending + semantic class Grad-CAM)
+bash run_semantic.sh data/pcb_dslr_samples results/semantic --gradcam
+
+# Question 2: Instance Segmentation (Clipped Mask-IoU/containment NMS + enforces >=5 Grad-CAMs on >=3 boards for dir inputs)
+bash run_instance.sh data/pcb_dslr_samples results/instance --gradcam
 ```
+Outputs:
+- **Semantic (`results/semantic/`):** `<board_id>_rgb.png`, `<board_id>_overlay.png`, `<board_id>_black_masks.png`, `<board_id>_gradcam.png`, `<board_id>_semantic.json`, `class_legend.png`, `run_manifest.json`.
+- **Instance (`results/instance/`):** `<board_id>_rgb.png`, `<board_id>_overlay.png`, `<board_id>_black_masks.png` (pure `(0,0,0)` + canonical `DISPLAY_RGB`), `<board_id>_instances.png` (white outlines + integer IDs), `<board_id>_instance_ids.png` (`uint16`), `<board_id>_gradcam.png` + `<board_id>_gradcam_01..05.png`, `<board_id>_instances.json`, `class_legend.png`, `run_manifest.json`.
 
 ---
 
-## 6. Standalone Inference & Evaluation Commands
-
-Both standalone inference scripts import **only** installed third-party libraries (`torch`, `torchvision`, `numpy`, `PIL`, `cv2`, `scipy`). No training-time code is imported.
-
-### Semantic Segmentation (Question 1)
-```bash
-# One-command standalone execution
-bash run_semantic.sh /path/to/DSLR/images results/semantic --gradcam
-```
-Outputs saved in `results/semantic/`:
-- `<board_id>_rgb.png`: Original RGB DSLR image.
-- `<board_id>_overlay.png`: 45% class color overlay on RGB.
-- `<board_id>_black_masks.png`: Component masks on pure black canvas (Figure 1b format).
-- `<board_id>_gradcam.png`: Layer4 Grad-CAM heatmap highlighting component features.
-- `<board_id>_semantic.json`: Per-class pixel counts, mean confidence, and metadata.
-- `class_legend.png`: 25-class authoritative color legend.
-- `run_manifest.json`: Execution manifest with board dimensions, model hash, and timestamps.
-
-### Instance Segmentation (Question 2)
-```bash
-# One-command standalone execution
-bash run_instance.sh /path/to/DSLR/images results/instance --gradcam
-```
-Outputs saved in `results/instance/`:
-- `<board_id>_rgb.png`: Original RGB DSLR image.
-- `<board_id>_overlay.png`: Transparent overlay.
-- `<board_id>_black_masks.png`: Geometry-aware instance masks on pure black canvas.
-- `<board_id>_instances.png`: Class-colored masks with unique instance IDs on bounding boxes.
-- `<board_id>_instance_ids.png`: 16-bit PNG containing raw integer instance IDs.
-- `<board_id>_gradcam.png` & `<board_id>_gradcam_01..05.png`: Query-conditioned Grad-CAMs for up to 5 instances.
-- `<board_id>_instances.json`: Detailed instance list (ID, class, confidence, bbox, pixel area).
-- `class_legend.png`: 25-class color legend.
-- `run_manifest.json`: Complete execution record.
-
----
-
-## 7. Submission Checklist Verification
-
-- [x] **Expected Directory Structure**: `src/semantic/`, `src/instance/`, `checkpoints/`, `results/`, `scripts/`.
-- [x] **Parameter Budget Compliance**: Deployed student has $18.50\text{M}$ parameters ($\le 19.504\text{M} \implies E_i = 1.1000$ ceiling, $\le 23.6\text{M}$ hard cap).
-- [x] **Standalone Inference**: `inference_semantic.py` and `inference_instance.py` are fully self-contained.
-- [x] **Shell Launchers**: `run_semantic.sh` and `run_instance.sh` located at repository root and in `scripts/`.
-- [x] **Zero Target-Data Leakage**: Student weights and thresholds frozen strictly on source validation split.
-- [x] **Required Visualizations**: Pure-black canvases, overlays, instance IDs, 25-class legends, and Layer4 Grad-CAMs.
+## 4. Zero-Shot Integrity & Non-Graded Auxiliary Teacher Separation
+- Target DSLR boards, Zenodo IC boxes, and our non-graded auxiliary diagnostic teacher (`scripts/train_teacher_yolo.py` using `yolov8l-seg.pt` + `scripts/offline_teacher_dslr.py` + SAM — distinct from the instructor's blinded `YOLO26-L` grading reference) never touch student weights, checkpoint selection, or threshold calibration.
+- Checked-in `checkpoints/best_*.ckpt` and `results/{semantic,instance,plots}/*` remain pre-rebuild legacy ResNet-18 (`18,744,410`-param) placeholders until regenerated on Kaggle GPU.
+- All `*_stats.json` metrics and `results/plots/*` charts reflect source-domain validation unless explicitly labeled `pseudo_metrics` on public diagnostic samples.

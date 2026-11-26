@@ -1,4 +1,4 @@
-# Install a mutually compatible PyTorch/torchvision pair for your allocated GPU.
+# Install a mutually compatible PyTorch/torchvision pair for your GPU/CPU.
 numpy>=1.26
 scipy>=1.11
 Pillow>=10
@@ -7,3 +7,5 @@ matplotlib>=3.8
 tqdm>=4.65
 pyyaml>=6.0
 ultralytics>=8.0.0
+# Training-time backbone pretrained weights only (standalone inference does not require timm):
+timm>=0.9.12

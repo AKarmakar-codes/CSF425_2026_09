@@ -1,24 +1,27 @@
-"""Standalone Semantic Segmentation Inference (Zero-src/ Import Purity).
+"""Standalone Semantic Segmentation Inference (Question 1 — Zero src/ Imports).
 
-Conforms strictly to Assignment II Master Execution Plan (Step 6, 7, 8) & PDF Rubric:
-- Zero-src/ Import Purity: Imports ONLY third-party packages (torch, torchvision, numpy, cv2, PIL).
-- Dual-Checkpoint Compatibility: Loads both CompactMask2Former and legacy checkpoints.
-- Sliding-Window 1024x1024 Tiling: With 256px overlap (stride 768) and 2D Hann window blending.
-- Zero-Parameter Studio Background Filter: Suppresses false positives on table outside PCB footprint.
-- True Differentiable Grad-CAM: Hooks spatial feature maps for explainability.
-- Outputs: <board_id>_rgb.png, <board_id>_overlay.png, <board_id>_black_masks.png,
-           <board_id>_gradcam.png, class_legend.png, run_manifest.json.
+Conforms strictly to `DL_CSF425_Assignment-II.pdf` Sections 4, 6, 7, 8:
+- Imports ONLY standard library and installed third-party packages (`torch`, `numpy`, `cv2`,
+  `PIL`). Zero imports from training-time `src/` or internet weight downloads.
+- Exact `PCB-Mask2Former-v2` construction from `ckpt["model_config"]` with `strict=True`.
+- 1024x1024 sliding window (stride 768) + 2D cosine-tapered Hann blending.
+- Deterministic studio-table PCB footprint suppression (eliminates table FPs).
+- True differentiable Grad-CAM hooked at `pixel_decoder.mask_features_out` (1/4 spatial map).
+- Outputs exact required files: `<board_id>_rgb.png`, `<board_id>_overlay.png`,
+  `<board_id>_black_masks.png`, `<board_id>_gradcam.png`, `<board_id>_semantic.json`,
+  `class_legend.png`, and `run_manifest.json`.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import math
 import platform
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -26,624 +29,780 @@ from PIL import Image, ImageDraw
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchvision.models import resnet18, ResNet18_Weights
 
-# Canonical 25 component classes (1-indexed, IDs 1..25)
 CLASSES: Tuple[str, ...] = (
     "R", "C", "U", "Q", "J", "L", "RA", "D", "RN", "TP",
     "IC", "P", "CR", "M", "BTN", "FB", "CRA", "SW", "T", "F",
     "V", "LED", "S", "QA", "JP",
 )
-
 NUM_CLASSES = 25
 BACKGROUND_ID = 0
-IGNORE_ID = 255
+P_MAX_CEILING = 23_600_000
 
-# High-Contrast Visual / Display Palette (RGB)
 DISPLAY_RGB: np.ndarray = np.array([
-    [229, 57, 53],   # 1: R
-    [30, 136, 229],  # 2: C
-    [0, 172, 193],   # 3: U
-    [142, 36, 170],  # 4: Q
-    [251, 140, 0],   # 5: J
-    [67, 160, 71],   # 6: L
-    [109, 76, 65],   # 7: RA
-    [216, 27, 96],   # 8: D
-    [57, 73, 171],   # 9: RN
-    [192, 202, 51],  # 10: TP
-    [0, 137, 123],   # 11: IC
-    [255, 179, 0],   # 12: P
-    [94, 53, 177],   # 13: CR
-    [3, 155, 229],   # 14: M
-    [117, 117, 117], # 15: BTN
-    [253, 216, 59],  # 16: FB
-    [33, 33, 33],    # 17: CRA
-    [126, 87, 194],  # 18: SW
-    [244, 81, 30],   # 19: T
-    [46, 125, 50],   # 20: F
-    [40, 53, 147],   # 21: V
-    [124, 179, 66],  # 22: LED
-    [84, 110, 122],  # 23: S
-    [194, 24, 91],   # 24: QA
-    [249, 168, 37],  # 25: JP
+    [229, 57, 53],   [30, 136, 229],  [0, 172, 193],   [142, 36, 170],  [251, 140, 0],
+    [67, 160, 71],   [109, 76, 65],   [216, 27, 96],   [57, 73, 171],   [192, 202, 51],
+    [0, 137, 123],   [255, 179, 0],   [94, 53, 177],   [3, 155, 229],   [117, 117, 117],
+    [253, 216, 59],  [33, 33, 33],    [126, 87, 194],  [244, 81, 30],   [46, 125, 50],
+    [40, 53, 147],   [124, 179, 66],  [84, 110, 122],  [194, 24, 91],   [249, 168, 37],
 ], dtype=np.uint8)
 
 
 # ---------------------------------------------------------------------------
-# Architecture 1: CompactMask2Former (Primary Re-Engineered Architecture)
+# Self-Contained Model Definitions (Exact Match to Training Architecture)
 # ---------------------------------------------------------------------------
 
-class ConvModule(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 3, padding: int = 1):
+def _gn_groups(ch: int) -> int:
+    for g in (32, 24, 16, 8, 4, 2):
+        if ch % g == 0:
+            return g
+    return 1
+
+
+class LayerNorm2d(nn.Module):
+    def __init__(self, num_channels: int, eps: float = 1e-6):
         super().__init__()
-        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size=kernel_size, padding=padding, bias=False)
-        self.gn = nn.GroupNorm(num_groups=32, num_channels=out_channels)
-        self.relu = nn.ReLU(inplace=True)
+        self.weight = nn.Parameter(torch.ones(num_channels))
+        self.bias = nn.Parameter(torch.zeros(num_channels))
+        self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.relu(self.gn(self.conv(x)))
+        u = x.mean(1, keepdim=True)
+        s = (x - u).pow(2).mean(1, keepdim=True)
+        return self.weight[:, None, None] * ((x - u) / torch.sqrt(s + self.eps)) + self.bias[:, None, None]
 
 
-class FPNPixelDecoder(nn.Module):
-    def __init__(self, in_channels: Dict[str, int], hidden_dim: int = 256, mask_dim: int = 256):
+class ConvNeXtMLP(nn.Module):
+    def __init__(self, dim: int):
         super().__init__()
-        self.hidden_dim = hidden_dim
-        self.lateral_c5 = nn.Conv2d(in_channels["res5"], hidden_dim, kernel_size=1)
-        self.lateral_c4 = nn.Conv2d(in_channels["res4"], hidden_dim, kernel_size=1)
-        self.lateral_c3 = nn.Conv2d(in_channels["res3"], hidden_dim, kernel_size=1)
-        self.lateral_c2 = nn.Conv2d(in_channels["res2"], hidden_dim, kernel_size=1)
-        self.output_p5 = ConvModule(hidden_dim, hidden_dim, kernel_size=3, padding=1)
-        self.output_p4 = ConvModule(hidden_dim, hidden_dim, kernel_size=3, padding=1)
-        self.output_p3 = ConvModule(hidden_dim, hidden_dim, kernel_size=3, padding=1)
-        self.mask_features_conv = ConvModule(hidden_dim, mask_dim, kernel_size=3, padding=1)
+        self.fc1 = nn.Linear(dim, dim * 4)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(dim * 4, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(self.act(self.fc1(x)))
+
+
+class ConvNeXtBlock(nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.conv_dw = nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim)
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.mlp = ConvNeXtMLP(dim)
+        self.gamma = nn.Parameter(torch.ones(dim) * 1e-6)
+        self.drop_path = nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        sc = x
+        x = self.conv_dw(x).permute(0, 2, 3, 1)
+        x = self.gamma * self.mlp(self.norm(x))
+        return sc + x.permute(0, 3, 1, 2)
+
+
+class ConvNeXtStage(nn.Module):
+    def __init__(self, in_chs: int, out_chs: int, depth: int, downsample: bool):
+        super().__init__()
+        self.downsample = (
+            nn.Sequential(LayerNorm2d(in_chs), nn.Conv2d(in_chs, out_chs, 2, stride=2))
+            if downsample else nn.Identity()
+        )
+        self.blocks = nn.Sequential(*[ConvNeXtBlock(out_chs) for _ in range(depth)])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.blocks(self.downsample(x))
+
+
+class ConvNeXtPicoBackbone(nn.Module):
+    def __init__(self, use_detail_stem: bool = True):
+        super().__init__()
+        depths, dims = (2, 2, 6, 2), (64, 128, 256, 512)
+        self.stem = nn.Sequential(nn.Conv2d(3, dims[0], 4, stride=4), LayerNorm2d(dims[0]))
+        self.stages = nn.ModuleList([
+            ConvNeXtStage(dims[0] if i == 0 else dims[i - 1], dims[i], depths[i], downsample=(i > 0))
+            for i in range(4)
+        ])
+        self.detail_stem = (
+            nn.Sequential(
+                nn.Conv2d(3, 32, 3, stride=2, padding=1, bias=False), nn.GroupNorm(8, 32), nn.GELU(),
+                nn.Conv2d(32, 64, 3, stride=2, padding=1, bias=False), nn.GroupNorm(8, 64), nn.GELU(),
+            ) if use_detail_stem else None
+        )
+        self.out_channels = {"res2": 64, "res3": 128, "res4": 256, "res5": 512}
+        if use_detail_stem:
+            self.out_channels["detail"] = 64
+
+    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        out: Dict[str, torch.Tensor] = {}
+        if self.detail_stem is not None:
+            out["detail"] = self.detail_stem(x)
+        f = self.stem(x)
+        out["res2"] = self.stages[0](f)
+        out["res3"] = self.stages[1](out["res2"])
+        out["res4"] = self.stages[2](out["res3"])
+        out["res5"] = self.stages[3](out["res4"])
+        return out
+
+
+class PositionEmbeddingSine2D(nn.Module):
+    def __init__(self, num_pos_feats: int, temperature: float = 10000.0):
+        super().__init__()
+        self.num_pos_feats = num_pos_feats
+        self.temperature = temperature
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, _, H, W = x.shape
+        n = self.num_pos_feats // 4
+        dim_t = self.temperature ** (2 * (torch.arange(n, device=x.device, dtype=torch.float32) // 2) / max(1, n))
+        yy, xx = torch.meshgrid(
+            torch.linspace(0.0, 2.0 * math.pi, H, device=x.device, dtype=torch.float32),
+            torch.linspace(0.0, 2.0 * math.pi, W, device=x.device, dtype=torch.float32),
+            indexing="ij",
+        )
+        pos_y, pos_x = yy[..., None] / dim_t, xx[..., None] / dim_t
+        pe = torch.cat((pos_y.sin(), pos_y.cos(), pos_x.sin(), pos_x.cos()), dim=-1)
+        return pe.permute(2, 0, 1).unsqueeze(0).expand(B, -1, -1, -1).to(x.dtype)
+
+
+class SepConvGN(nn.Module):
+    def __init__(self, ch: int):
+        super().__init__()
+        self.dw = nn.Conv2d(ch, ch, 3, padding=1, groups=ch, bias=False)
+        self.pw = nn.Conv2d(ch, ch, 1, bias=False)
+        self.gn = nn.GroupNorm(_gn_groups(ch), ch)
+        self.act = nn.GELU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act(self.gn(self.pw(self.dw(x))))
+
+
+class SEBlock(nn.Module):
+    def __init__(self, ch: int, reduction: int = 8):
+        super().__init__()
+        mid = max(8, ch // reduction)
+        self.fc1 = nn.Conv2d(ch, mid, 1)
+        self.act = nn.GELU()
+        self.fc2 = nn.Conv2d(mid, ch, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.sigmoid(self.fc2(self.act(self.fc1(F.adaptive_avg_pool2d(x, 1)))))
+
+
+class BiFPNLevel(nn.Module):
+    def __init__(self, ch: int, n_inputs: int = 2):
+        super().__init__()
+        self.weights = nn.Parameter(torch.ones(n_inputs, dtype=torch.float32))
+        self.conv = SepConvGN(ch)
+        self.se = SEBlock(ch)
+
+    def forward(self, *xs: torch.Tensor) -> torch.Tensor:
+        w = F.relu(self.weights)
+        w = w / (w.sum() + 1e-4)
+        return self.se(self.conv(sum(w[i] * xs[i] for i in range(len(xs)))))
+
+
+class CoarseContextBlock(nn.Module):
+    def __init__(self, d_model: int, nheads: int = 8, mlp_ratio: float = 3.0):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(d_model)
+        self.attn = nn.MultiheadAttention(d_model, nheads, batch_first=True)
+        self.norm2 = nn.LayerNorm(d_model)
+        ff = int(d_model * mlp_ratio)
+        self.mlp = nn.Sequential(nn.Linear(d_model, ff), nn.GELU(), nn.Linear(ff, d_model))
+
+    def forward(self, x_flat: torch.Tensor, pos_flat: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(x_flat)
+        qk = h + pos_flat
+        x_flat = x_flat + self.attn(qk, qk, h, need_weights=False)[0]
+        return x_flat + self.mlp(self.norm2(x_flat))
+
+
+class BiFPNContextPixelDecoder(nn.Module):
+    def __init__(self, in_channels: Dict[str, int], hidden_dim: int = 192, mask_dim: int = 192, num_context_layers: int = 2):
+        super().__init__()
+        g = _gn_groups(hidden_dim)
+        self.lat_c2 = nn.Sequential(nn.Conv2d(in_channels["res2"], hidden_dim, 1, bias=False), nn.GroupNorm(g, hidden_dim))
+        self.lat_c3 = nn.Sequential(nn.Conv2d(in_channels["res3"], hidden_dim, 1, bias=False), nn.GroupNorm(g, hidden_dim))
+        self.lat_c4 = nn.Sequential(nn.Conv2d(in_channels["res4"], hidden_dim, 1, bias=False), nn.GroupNorm(g, hidden_dim))
+        self.lat_c5 = nn.Sequential(nn.Conv2d(in_channels["res5"], hidden_dim, 1, bias=False), nn.GroupNorm(g, hidden_dim))
+        self.has_detail = "detail" in in_channels
+        self.lat_detail = (
+            nn.Sequential(nn.Conv2d(in_channels["detail"], hidden_dim, 1, bias=False), nn.GroupNorm(g, hidden_dim))
+            if self.has_detail else None
+        )
+        self.pe_2d = PositionEmbeddingSine2D(hidden_dim)
+        nheads = 8 if hidden_dim % 8 == 0 else 4
+        self.p5_context = nn.ModuleList([CoarseContextBlock(hidden_dim, nheads=nheads) for _ in range(num_context_layers)])
+        self.td_p4 = BiFPNLevel(hidden_dim, 2)
+        self.td_p3 = BiFPNLevel(hidden_dim, 2)
+        self.td_p2 = BiFPNLevel(hidden_dim, 3 if self.has_detail else 2)
+        self.bu_p3 = BiFPNLevel(hidden_dim, 3)
+        self.bu_p4 = BiFPNLevel(hidden_dim, 3)
+        self.bu_p5 = BiFPNLevel(hidden_dim, 2)
+        self.mask_features_out = nn.Sequential(
+            nn.Conv2d(hidden_dim, mask_dim, 3, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(mask_dim), mask_dim),
+            nn.GELU(),
+        )
 
     def forward(self, features: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, List[torch.Tensor]]:
-        c2, c3, c4, c5 = features["res2"], features["res3"], features["res4"], features["res5"]
-        p5 = self.lateral_c5(c5)
-        p4 = self.lateral_c4(c4) + F.interpolate(p5, size=c4.shape[-2:], mode="nearest")
-        p3 = self.lateral_c3(c3) + F.interpolate(p4, size=c3.shape[-2:], mode="nearest")
-        p2 = self.lateral_c2(c2) + F.interpolate(p3, size=c2.shape[-2:], mode="nearest")
-        p5_out = self.output_p5(p5)
-        p4_out = self.output_p4(p4)
-        p3_out = self.output_p3(p3)
-        mask_features = self.mask_features_conv(p2)
-        return mask_features, [p3_out, p4_out, p5_out]
+        p2_in, p3_in = self.lat_c2(features["res2"]), self.lat_c3(features["res3"])
+        p4_in, p5_in = self.lat_c4(features["res4"]), self.lat_c5(features["res5"])
+        B, C, H5, W5 = p5_in.shape
+        pos5 = self.pe_2d(p5_in).flatten(2).transpose(1, 2)
+        x5 = p5_in.flatten(2).transpose(1, 2)
+        for blk in self.p5_context:
+            x5 = blk(x5, pos5)
+        p5_ctx = x5.transpose(1, 2).reshape(B, C, H5, W5)
+
+        p4_td = self.td_p4(p4_in, F.interpolate(p5_ctx, size=p4_in.shape[-2:], mode="bilinear", align_corners=False))
+        p3_td = self.td_p3(p3_in, F.interpolate(p4_td, size=p3_in.shape[-2:], mode="bilinear", align_corners=False))
+        p3_up = F.interpolate(p3_td, size=p2_in.shape[-2:], mode="bilinear", align_corners=False)
+        if self.lat_detail is not None and "detail" in features:
+            p2_out = self.td_p2(p2_in, p3_up, self.lat_detail(features["detail"]))
+        else:
+            p2_out = self.td_p2(p2_in, p3_up)
+
+        p3_out = self.bu_p3(p3_in, p3_td, F.interpolate(p2_out, size=p3_in.shape[-2:], mode="bilinear", align_corners=False))
+        p4_out = self.bu_p4(p4_in, p4_td, F.interpolate(p3_out, size=p4_in.shape[-2:], mode="bilinear", align_corners=False))
+        p5_out = self.bu_p5(p5_ctx, F.interpolate(p4_out, size=p5_in.shape[-2:], mode="bilinear", align_corners=False))
+        return self.mask_features_out(p2_out), [p3_out, p4_out, p5_out]
 
 
-class HaloDilatedCrossAttention(nn.Module):
-    def __init__(self, d_model: int = 256, nheads: int = 8, halo_kernel: int = 5):
+class PurePyTorchMSDeformAttn(nn.Module):
+    def __init__(self, d_model: int = 192, n_levels: int = 2, n_heads: int = 8, n_points: int = 4):
         super().__init__()
-        self.d_model = d_model
-        self.nheads = nheads
-        self.halo_kernel = halo_kernel
-        self.padding = halo_kernel // 2
+        self.d_model, self.n_levels, self.n_heads, self.n_points = d_model, n_levels, n_heads, n_points
+        self.sampling_offsets = nn.Linear(d_model, n_heads * n_levels * n_points * 2)
+        self.attention_weights = nn.Linear(d_model, n_heads * n_levels * n_points)
+        self.value_proj = nn.Linear(d_model, d_model)
+        self.output_proj = nn.Linear(d_model, d_model)
+
+    def forward(self, query, reference_points, input_flatten, spatial_shapes):
+        B, Lq, _ = query.shape
+        hd = self.d_model // self.n_heads
+        value = self.value_proj(input_flatten).view(B, -1, self.n_heads, hd)
+        offsets = self.sampling_offsets(query).view(B, Lq, self.n_heads, self.n_levels, self.n_points, 2)
+        attn = F.softmax(
+            self.attention_weights(query).view(B, Lq, self.n_heads, self.n_levels * self.n_points).float(), dim=-1
+        ).to(value.dtype).view(B, Lq, self.n_heads, self.n_levels, self.n_points)
+        norm = torch.tensor([[w, h] for (h, w) in spatial_shapes], dtype=query.dtype, device=query.device)
+        grids = 2.0 * (reference_points[:, :, None, :, None, :] + offsets / norm[None, None, None, :, None, :]) - 1.0
+        sampled_list, st = [], 0
+        for lvl, (H_l, W_l) in enumerate(spatial_shapes):
+            en = st + H_l * W_l
+            vl = value[:, st:en].permute(0, 2, 3, 1).reshape(B * self.n_heads, hd, H_l, W_l)
+            gl = grids[:, :, :, lvl].permute(0, 2, 1, 3, 4).reshape(B * self.n_heads, Lq, self.n_points, 2)
+            sp = F.grid_sample(vl.float(), gl.float(), mode="bilinear", padding_mode="zeros", align_corners=False).to(query.dtype)
+            sampled_list.append(sp.view(B, self.n_heads, hd, Lq, self.n_points).permute(0, 3, 1, 2, 4))
+            st = en
+        out = (torch.stack(sampled_list, dim=4) * attn.unsqueeze(3)).sum(dim=(-2, -1)).reshape(B, Lq, self.d_model)
+        return self.output_proj(out)
+
+
+class MSDeformEncLayer(nn.Module):
+    def __init__(self, d_model: int, n_levels: int, nheads: int = 8, n_points: int = 4, d_ffn: int = 512):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(d_model)
+        self.deform_attn = PurePyTorchMSDeformAttn(d_model, n_levels=n_levels, n_heads=nheads, n_points=n_points)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(nn.Linear(d_model, d_ffn), nn.GELU(), nn.Linear(d_ffn, d_model))
+
+    def forward(self, src, pos, ref_pts, spatial_shapes):
+        h = self.norm1(src)
+        src = src + self.deform_attn(h + pos, ref_pts, h, spatial_shapes)
+        return src + self.ffn(self.norm2(src))
+
+
+class MSDeformablePyTorchPixelDecoder(nn.Module):
+    def __init__(self, in_channels: Dict[str, int], hidden_dim: int = 192, mask_dim: int = 192, num_layers: int = 4, encode_levels: Sequence[str] = ("res4", "res5")):
+        super().__init__()
+        self.hidden_dim, self.encode_levels = hidden_dim, tuple(encode_levels)
+        n_lvl = len(self.encode_levels)
+        g = _gn_groups(hidden_dim)
+        self.lat_c2 = nn.Sequential(nn.Conv2d(in_channels["res2"], hidden_dim, 1, bias=False), nn.GroupNorm(g, hidden_dim))
+        self.lat_c3 = nn.Sequential(nn.Conv2d(in_channels["res3"], hidden_dim, 1, bias=False), nn.GroupNorm(g, hidden_dim))
+        self.lat_c4 = nn.Sequential(nn.Conv2d(in_channels["res4"], hidden_dim, 1, bias=False), nn.GroupNorm(g, hidden_dim))
+        self.lat_c5 = nn.Sequential(nn.Conv2d(in_channels["res5"], hidden_dim, 1, bias=False), nn.GroupNorm(g, hidden_dim))
+        self.has_detail = "detail" in in_channels
+        self.lat_detail = nn.Sequential(nn.Conv2d(in_channels["detail"], hidden_dim, 1, bias=False), nn.GroupNorm(g, hidden_dim)) if self.has_detail else None
+        self.pe_2d = PositionEmbeddingSine2D(hidden_dim)
+        self.level_embed = nn.Parameter(torch.zeros(n_lvl, hidden_dim))
+        nheads = 8 if hidden_dim % 8 == 0 else 4
+        self.enc_layers = nn.ModuleList([MSDeformEncLayer(hidden_dim, n_lvl, nheads=nheads, d_ffn=hidden_dim * 3) for _ in range(num_layers)])
+        self.smooth_p3 = SepConvGN(hidden_dim)
+        self.smooth_p2 = BiFPNLevel(hidden_dim, 3 if self.has_detail else 2)
+        self.mask_features_out = nn.Sequential(
+            nn.Conv2d(hidden_dim, mask_dim, 3, padding=1, bias=False), nn.GroupNorm(_gn_groups(mask_dim), mask_dim), nn.GELU()
+        )
+
+    def forward(self, features: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        proj = {k: getattr(self, f"lat_c{k[-1]}")(features[k]) for k in ("res2", "res3", "res4", "res5")}
+        srcs, poss, shapes = [], [], []
+        for lvl, name in enumerate(self.encode_levels):
+            f = proj[name]
+            shapes.append(f.shape[-2:])
+            srcs.append(f.flatten(2).transpose(1, 2))
+            poss.append(self.pe_2d(f).flatten(2).transpose(1, 2) + self.level_embed[lvl].view(1, 1, -1))
+        src_flat, pos_flat = torch.cat(srcs, dim=1), torch.cat(poss, dim=1)
+        ref_pts = torch.cat([
+            torch.stack(torch.meshgrid(
+                (torch.arange(H_l, device=src_flat.device, dtype=src_flat.dtype) + 0.5) / H_l,
+                (torch.arange(W_l, device=src_flat.device, dtype=src_flat.dtype) + 0.5) / W_l, indexing="ij"
+            )[::-1], dim=-1).reshape(-1, 2)
+            for (H_l, W_l) in shapes
+        ], dim=0).unsqueeze(0).unsqueeze(2).expand(src_flat.shape[0], -1, len(shapes), -1)
+        for layer in self.enc_layers:
+            src_flat = layer(src_flat, pos_flat, ref_pts, shapes)
+        st = 0
+        for name, (H_l, W_l) in zip(self.encode_levels, shapes):
+            en = st + H_l * W_l
+            proj[name] = src_flat[:, st:en].transpose(1, 2).reshape(-1, self.hidden_dim, H_l, W_l)
+            st = en
+        p5_out, p4_out = proj["res5"], proj["res4"]
+        p3_out = proj["res3"] if "res3" in self.encode_levels else self.smooth_p3(proj["res3"] + F.interpolate(p4_out, size=proj["res3"].shape[-2:], mode="bilinear", align_corners=False))
+        p3_up = F.interpolate(p3_out, size=proj["res2"].shape[-2:], mode="bilinear", align_corners=False)
+        p2_out = self.smooth_p2(proj["res2"], p3_up, self.lat_detail(features["detail"])) if (self.lat_detail is not None and "detail" in features) else self.smooth_p2(proj["res2"], p3_up)
+        return self.mask_features_out(p2_out), [p3_out, p4_out, p5_out]
+
+
+class DualBranchMaskedCrossAttention(nn.Module):
+    def __init__(self, d_model: int = 192, nheads: int = 8, use_halo: bool = True):
+        super().__init__()
+        self.nheads, self.head_dim, self.use_halo = nheads, d_model // nheads, use_halo
         self.q_proj = nn.Linear(d_model, d_model)
         self.k_proj = nn.Linear(d_model, d_model)
         self.v_proj = nn.Linear(d_model, d_model)
         self.out_proj = nn.Linear(d_model, d_model)
+        if use_halo:
+            self.q_halo_proj = nn.Linear(d_model, d_model)
+            self.out_halo_proj = nn.Linear(d_model, d_model)
+            self.halo_gate = nn.Parameter(torch.tensor(0.1))
 
-    def forward(self, query: torch.Tensor, key_value: torch.Tensor, attn_mask: Optional[torch.Tensor] = None, use_halo_dilation: bool = True) -> torch.Tensor:
-        B, Q, D = query.shape
-        HW = key_value.shape[1]
-        q = self.q_proj(query).view(B, Q, self.nheads, D // self.nheads).transpose(1, 2)
-        k = self.k_proj(key_value).view(B, HW, self.nheads, D // self.nheads).transpose(1, 2)
-        v = self.v_proj(key_value).view(B, HW, self.nheads, D // self.nheads).transpose(1, 2)
-        scores = torch.matmul(q, k.transpose(-2, -1)) / (D // self.nheads) ** 0.5
-        if attn_mask is not None:
-            if use_halo_dilation and self.halo_kernel > 1:
-                dilated_mask = F.max_pool2d(attn_mask.float(), kernel_size=self.halo_kernel, stride=1, padding=self.padding)
-            else:
-                dilated_mask = attn_mask.float()
-            mask_flat = dilated_mask.flatten(2).unsqueeze(1)
-            attn_bias = (1.0 - (mask_flat > 0.5).float()) * -10000.0
-            scores = scores + attn_bias
-        attn_weights = F.softmax(scores, dim=-1)
-        out = torch.matmul(attn_weights, v).transpose(1, 2).contiguous().view(B, Q, D)
-        return self.out_proj(out)
+    @staticmethod
+    def _attend(q_h, k_h, v_h, allow):
+        B, H, Q, Dh = q_h.shape
+        scores = torch.matmul(q_h.float(), k_h.float().transpose(-2, -1)) * (Dh ** -0.5)
+        if allow is not None:
+            has_any = allow.any(dim=-1, keepdim=True)
+            safe = torch.where(has_any, allow, torch.ones_like(allow))
+            scores = scores.masked_fill(~safe.unsqueeze(1), -1e9)
+        return torch.matmul(F.softmax(scores, dim=-1).to(v_h.dtype), v_h).transpose(1, 2).contiguous().view(B, Q, H * Dh)
+
+    def forward(self, query, query_pos, key_feats, val_feats, allow_tight=None, allow_halo=None):
+        B, Q, _ = query.shape
+        HW = key_feats.shape[1]
+        k = self.k_proj(key_feats).view(B, HW, self.nheads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(val_feats).view(B, HW, self.nheads, self.head_dim).transpose(1, 2)
+        q_in = query + query_pos
+        seg = self.out_proj(self._attend(self.q_proj(q_in).view(B, Q, self.nheads, self.head_dim).transpose(1, 2), k, v, allow_tight))
+        cls_delta = None
+        if self.use_halo:
+            qh = self.q_halo_proj(q_in).view(B, Q, self.nheads, self.head_dim).transpose(1, 2)
+            cls_delta = torch.tanh(self.halo_gate) * self.out_halo_proj(self._attend(qh, k, v, allow_halo if allow_halo is not None else allow_tight))
+        return seg, cls_delta
 
 
-class TransformerDecoderLayer(nn.Module):
-    def __init__(self, d_model: int = 256, nheads: int = 8, dim_feedforward: int = 512, halo_kernel: int = 5):
+class Mask2FormerDecoderLayer(nn.Module):
+    def __init__(self, d_model: int = 192, nheads: int = 8, dim_feedforward: int = 768, use_halo: bool = True):
         super().__init__()
+        self.norm_ca = nn.LayerNorm(d_model)
+        self.cross_attn = DualBranchMaskedCrossAttention(d_model, nheads=nheads, use_halo=use_halo)
+        self.norm_sa = nn.LayerNorm(d_model)
         self.self_attn = nn.MultiheadAttention(d_model, nheads, batch_first=True)
-        self.norm1 = nn.LayerNorm(d_model)
-        self.cross_attn = HaloDilatedCrossAttention(d_model, nheads, halo_kernel=halo_kernel)
-        self.norm2 = nn.LayerNorm(d_model)
-        self.linear1 = nn.Linear(d_model, dim_feedforward)
-        self.activation = nn.ReLU(inplace=True)
-        self.linear2 = nn.Linear(dim_feedforward, d_model)
-        self.norm3 = nn.LayerNorm(d_model)
+        self.norm_ffn = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(nn.Linear(d_model, dim_feedforward), nn.GELU(), nn.Identity(), nn.Linear(dim_feedforward, d_model), nn.Identity())
 
-    def forward(self, query: torch.Tensor, feature_map: torch.Tensor, prev_mask: Optional[torch.Tensor] = None, use_halo: bool = True) -> torch.Tensor:
-        q2 = self.self_attn(query, query, query)[0]
-        query = self.norm1(query + q2)
-        H, W = feature_map.shape[-2:]
-        prev_mask_interp = F.interpolate(prev_mask, size=(H, W), mode="bilinear", align_corners=False) if prev_mask is not None else None
-        feature_flat = feature_map.flatten(2).transpose(1, 2)
-        q_cross = self.cross_attn(query, feature_flat, attn_mask=prev_mask_interp, use_halo_dilation=use_halo)
-        query = self.norm2(query + q_cross)
-        q_ff = self.linear2(self.activation(self.linear1(query)))
-        return self.norm3(query + q_ff)
+    def forward(self, query, query_pos, feat_map, pos_map, prev_prob, halo_kernel: int = 3):
+        H, W = feat_map.shape[-2:]
+        ff = feat_map.flatten(2).transpose(1, 2)
+        kf = ff + pos_map.flatten(2).transpose(1, 2)
+        allow_tight, allow_halo = None, None
+        if prev_prob is not None:
+            m = F.interpolate(prev_prob.detach().float(), size=(H, W), mode="bilinear", align_corners=False)
+            allow_tight = (m > 0.5).flatten(2)
+            if self.cross_attn.use_halo and halo_kernel > 1:
+                allow_halo = (F.max_pool2d(m, halo_kernel, 1, halo_kernel // 2) > 0.5).flatten(2)
+        seg, cls_delta = self.cross_attn(self.norm_ca(query), query_pos, kf, ff, allow_tight, allow_halo)
+        query = query + seg
+        q_sa = self.norm_sa(query)
+        qk = q_sa + query_pos
+        query = query + self.self_attn(qk, qk, q_sa, need_weights=False)[0]
+        return query + self.ffn(self.norm_ffn(query)), cls_delta
 
 
 class HaloMaskedTransformerDecoder(nn.Module):
-    def __init__(self, num_classes: int = 25, num_queries: int = 150, d_model: int = 256, nheads: int = 8, num_layers: int = 6, dim_feedforward: int = 512, halo_kernel: int = 5, use_halo: bool = True):
+    def __init__(self, num_classes=25, num_queries=200, d_model=192, nheads=8, num_layers=6, dim_feedforward=768, use_halo=True, use_two_stage=True):
         super().__init__()
-        self.num_classes = num_classes
-        self.num_queries = num_queries
-        self.use_halo = use_halo
-        self.query_embed = nn.Embedding(num_queries, d_model)
+        self.num_classes, self.num_queries, self.d_model, self.use_two_stage = num_classes, num_queries, d_model, use_two_stage
         self.query_feat = nn.Embedding(num_queries, d_model)
-        self.layers = nn.ModuleList([
-            TransformerDecoderLayer(d_model, nheads, dim_feedforward, halo_kernel=halo_kernel)
-            for _ in range(num_layers)
-        ])
+        self.query_embed = nn.Embedding(num_queries, d_model)
+        self.pe_2d = PositionEmbeddingSine2D(d_model)
+        if use_two_stage:
+            self.enc_norm = nn.LayerNorm(d_model)
+            self.enc_level_embed = nn.Parameter(torch.zeros(3, d_model))
+            self.enc_cls_head = nn.Linear(d_model, num_classes)
+            self.enc_feat_proj = nn.Sequential(nn.Linear(d_model, d_model), nn.LayerNorm(d_model))
+            self.enc_pos_proj = nn.Sequential(nn.Linear(d_model, d_model), nn.LayerNorm(d_model))
+        self.layers = nn.ModuleList([Mask2FormerDecoderLayer(d_model, nheads, dim_feedforward, use_halo=use_halo) for _ in range(num_layers)])
+        self.decoder_norm = nn.LayerNorm(d_model)
         self.class_head = nn.Linear(d_model, num_classes + 1)
-        self.mask_embed_head = nn.Sequential(nn.Linear(d_model, d_model), nn.ReLU(inplace=True), nn.Linear(d_model, d_model))
+        self.mask_embed_head = nn.Sequential(nn.Linear(d_model, d_model), nn.ReLU(inplace=True), nn.Linear(d_model, d_model), nn.ReLU(inplace=True), nn.Linear(d_model, d_model))
+        self.scale_halo_kernels = (3, 3, 1)
 
-    def forward(self, mask_features: torch.Tensor, multi_scale_features: List[torch.Tensor]) -> List[Dict[str, torch.Tensor]]:
+    def _select_two_stage_queries(self, multi_scale: List[torch.Tensor], pos_maps: List[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
+        B = multi_scale[0].shape[0]
+        feats_l, pos_l, ranks_l = [], [], []
+        for li, (fmap, pmap) in enumerate(zip(multi_scale, pos_maps)):
+            _, C, H_l, W_l = fmap.shape
+            le = self.enc_level_embed[li % self.enc_level_embed.shape[0]].view(1, C, 1, 1)
+            fn = self.enc_norm((fmap + le).flatten(2).transpose(1, 2))
+            sc = self.enc_cls_head(fn).transpose(1, 2).reshape(B, self.num_classes, H_l, W_l).detach().float().sigmoid().max(dim=1, keepdim=True)[0]
+            pk = sc >= (F.max_pool2d(sc, kernel_size=3, stride=1, padding=1) - 1e-6)
+            rk = torch.where(pk, sc, sc * 0.25 - 1.0)
+            feats_l.append(fn)
+            pos_l.append(pmap.flatten(2).transpose(1, 2))
+            ranks_l.append(rk.flatten(1))
+        fa, pa, ra = torch.cat(feats_l, dim=1), torch.cat(pos_l, dim=1), torch.cat(ranks_l, dim=1)
+        k = min(self.num_queries, ra.shape[1])
+        _, ti = torch.topk(ra, k=k, dim=1, sorted=True)
+        ie = ti.unsqueeze(-1).expand(-1, -1, self.d_model)
+        sf, sp = torch.gather(fa, 1, ie), torch.gather(pa, 1, ie)
+        if k < self.num_queries:
+            sf = F.pad(sf, (0, 0, 0, self.num_queries - k))
+            sp = F.pad(sp, (0, 0, 0, self.num_queries - k))
+        return self.query_feat.weight.unsqueeze(0).expand(B, -1, -1) + self.enc_feat_proj(sf), self.enc_pos_proj(sp) + self.query_embed.weight.unsqueeze(0).expand(B, -1, -1)
+
+    def _heads(self, query, mask_features, cls_delta=None):
+        qn = self.decoder_norm(query)
+        qc = qn if cls_delta is None else self.decoder_norm(query + cls_delta)
+        return self.class_head(qc), torch.einsum("bqd,bdhw->bqhw", self.mask_embed_head(qn), mask_features)
+
+    def forward(self, mask_features: torch.Tensor, multi_scale: List[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
         B = mask_features.shape[0]
-        query = self.query_feat.weight.unsqueeze(0).repeat(B, 1, 1)
-        query_pos = self.query_embed.weight.unsqueeze(0).repeat(B, 1, 1)
-        outputs = []
-        cur_mask = None
-        for layer_idx, layer in enumerate(self.layers):
-            feat_map = multi_scale_features[layer_idx % len(multi_scale_features)]
-            query = layer(query + query_pos, feat_map, prev_mask=cur_mask, use_halo=self.use_halo)
-            class_logits = self.class_head(query)
-            mask_embed = self.mask_embed_head(query)
-            mask_logits = torch.einsum("bqd,bdhw->bqhw", mask_embed, mask_features)
-            outputs.append({"pred_logits": class_logits, "pred_masks": mask_logits})
-            cur_mask = mask_logits.sigmoid()
-        return outputs
+        pos_maps = [self.pe_2d(f) for f in multi_scale]
+        if self.use_two_stage:
+            q, qpos = self._select_two_stage_queries(multi_scale, pos_maps)
+        else:
+            q = self.query_feat.weight.unsqueeze(0).expand(B, -1, -1)
+            qpos = self.query_embed.weight.unsqueeze(0).expand(B, -1, -1)
+        logits, masks = self._heads(q, mask_features, None)
+        cur_prob = masks.sigmoid()
+        n_s = len(multi_scale)
+        for li, layer in enumerate(self.layers):
+            si = (n_s - 1) - (li % n_s)
+            q, cdelta = layer(q, qpos, multi_scale[si], pos_maps[si], cur_prob, self.scale_halo_kernels[si])
+            logits, masks = self._heads(q, mask_features, cdelta)
+            cur_prob = masks.sigmoid()
+        return logits, masks
 
 
 class CompactMask2Former(nn.Module):
-    def __init__(self, num_classes: int = 25, num_queries: int = 150, hidden_dim: int = 256, num_layers: int = 6, use_halo: bool = True):
+    def __init__(self, num_classes=25, num_queries=200, hidden_dim=192, num_layers=6, dim_feedforward=768, backbone_name="convnext_pico", pixel_decoder_type="bifpn_context", use_detail_stem=True, use_halo=True, use_two_stage=True, **_):
         super().__init__()
-        self.num_classes = num_classes
-        self.num_queries = num_queries
-        base = resnet18(weights=None)
-        self.backbone = nn.Module()
-        self.backbone.conv1 = base.conv1
-        self.backbone.bn1 = base.bn1
-        self.backbone.relu = base.relu
-        self.backbone.maxpool = base.maxpool
-        self.backbone.layer1 = base.layer1
-        self.backbone.layer2 = base.layer2
-        self.backbone.layer3 = base.layer3
-        self.backbone.layer4 = base.layer4
-        out_channels = {"res2": 64, "res3": 128, "res4": 256, "res5": 512}
-
-        self.pixel_decoder = FPNPixelDecoder(out_channels, hidden_dim=hidden_dim, mask_dim=hidden_dim)
-        self.transformer_decoder = HaloMaskedTransformerDecoder(
-            num_classes=num_classes, num_queries=num_queries, d_model=hidden_dim,
-            nheads=8, num_layers=num_layers, dim_feedforward=512, halo_kernel=5, use_halo=use_halo
-        )
+        if backbone_name != "convnext_pico":
+            raise ValueError(f"Unsupported backbone_name in standalone runner: {backbone_name}")
+        self.backbone = ConvNeXtPicoBackbone(use_detail_stem=use_detail_stem)
+        if pixel_decoder_type == "bifpn_context":
+            self.pixel_decoder = BiFPNContextPixelDecoder(self.backbone.out_channels, hidden_dim=hidden_dim, mask_dim=hidden_dim)
+        elif pixel_decoder_type == "msdeform_pytorch":
+            self.pixel_decoder = MSDeformablePyTorchPixelDecoder(self.backbone.out_channels, hidden_dim=hidden_dim, mask_dim=hidden_dim, encode_levels=("res4", "res5"))
+        else:
+            self.pixel_decoder = MSDeformablePyTorchPixelDecoder(self.backbone.out_channels, hidden_dim=hidden_dim, mask_dim=hidden_dim, encode_levels=("res3", "res4", "res5"))
+        nheads = 8 if hidden_dim % 8 == 0 else 4
+        self.transformer_decoder = HaloMaskedTransformerDecoder(num_classes, num_queries, hidden_dim, nheads, num_layers, dim_feedforward, use_halo=use_halo, use_two_stage=use_two_stage)
 
     def forward(self, images: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        x = self.backbone.relu(self.backbone.bn1(self.backbone.conv1(images)))
-        x = self.backbone.maxpool(x)
-        c2 = self.backbone.layer1(x)
-        c3 = self.backbone.layer2(c2)
-        c4 = self.backbone.layer3(c3)
-        c5 = self.backbone.layer4(c4)
-        features = {"res2": c2, "res3": c3, "res4": c4, "res5": c5}
-        mask_features, multi_scale = self.pixel_decoder(features)
-        outputs = self.transformer_decoder(mask_features, multi_scale)
-        final = outputs[-1]
-        return final["pred_logits"], final["pred_masks"]
+        mf, ms = self.pixel_decoder(self.backbone(images))
+        return self.transformer_decoder(mf, ms)
+
+
+def build_standalone_model(cfg: Dict[str, Any]) -> CompactMask2Former:
+    return CompactMask2Former(**{k: v for k, v in cfg.items() if k != "architecture" and k != "pretrained_backbone"})
 
 
 # ---------------------------------------------------------------------------
-# Architecture 2: Legacy Student (Backward-Compatible Fallback)
+# Deterministic Studio-Table Background Suppression, Tiling & Grad-CAM
 # ---------------------------------------------------------------------------
-
-def sine_position(batch, height, width, dim, device, dtype):
-    n = dim // 4
-    freq = torch.pow(10000.0, torch.arange(n, device=device, dtype=torch.float32) / max(1, n))
-    yy, xx = torch.meshgrid(
-        torch.linspace(0, 2 * torch.pi, height, device=device, dtype=torch.float32),
-        torch.linspace(0, 2 * torch.pi, width, device=device, dtype=torch.float32),
-        indexing="ij",
-    )
-    px = xx[..., None] / freq
-    py = yy[..., None] / freq
-    return torch.cat((px.sin(), px.cos(), py.sin(), py.cos()), dim=-1).reshape(1, height * width, dim).to(dtype).expand(batch, -1, -1)
-
-
-class QLayer(nn.Module):
-    def __init__(self, d=256, masked_attention=True, memory_size=32):
-        super().__init__()
-        self.masked_attention = masked_attention
-        self.memory_size = memory_size
-        heads = 8 if d % 8 == 0 else 4
-        self.self_attn = nn.MultiheadAttention(d, heads, batch_first=True)
-        self.cross_attn = nn.MultiheadAttention(d, heads, batch_first=True)
-        self.ffn = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
-        self.norms = nn.ModuleList(nn.LayerNorm(d) for _ in range(3))
-
-    def forward(self, q, m, mask):
-        n = self.norms[0](q)
-        q = q + self.self_attn(n, n, n, need_weights=False)[0]
-        n = self.norms[1](q)
-        if self.masked_attention:
-            blocked = (
-                F.interpolate(mask.detach(), (self.memory_size, self.memory_size), mode="bilinear", align_corners=False)
-                .flatten(2).sigmoid() < 0.5
-            )
-            blocked = blocked.repeat_interleave(self.cross_attn.num_heads, 0)
-            blocked = blocked.masked_fill(blocked.all(-1, keepdim=True), False)
-            cross = self.cross_attn(n, m, m, attn_mask=blocked, need_weights=False)[0]
-        else:
-            cross = self.cross_attn(n, m, m, need_weights=False)[0]
-        q = q + cross
-        return q + self.ffn(self.norms[2](q))
-
-
-class LegacyStudent(nn.Module):
-    def __init__(self, num_queries=100, hidden_dim=256, decoder_layers=6, masked_attention=True, memory_size=32, **kw):
-        super().__init__()
-        self.hidden_dim = hidden_dim
-        self.memory_size = memory_size
-        self.backbone = resnet18(weights=None)
-        self.backbone.fc = nn.Identity()
-        self.proj = nn.ModuleList(nn.Conv2d(c, hidden_dim, 1) for c in (64, 128, 256, 512))
-        self.scale_logits = nn.Parameter(torch.zeros(4))
-        num_groups = 16 if hidden_dim % 16 == 0 else 8
-        self.fuse = nn.Sequential(
-            nn.Conv2d(hidden_dim, hidden_dim, 3, padding=1),
-            nn.GroupNorm(num_groups, hidden_dim),
-            nn.GELU(),
-        )
-        self.query = nn.Embedding(num_queries, hidden_dim)
-        self.decoder = nn.ModuleList([
-            QLayer(hidden_dim, masked_attention=masked_attention, memory_size=memory_size)
-            for _ in range(decoder_layers)
-        ])
-        self.class_head = nn.Linear(hidden_dim, 26)
-        self.mask_embed = nn.Sequential(nn.Linear(hidden_dim, hidden_dim), nn.ReLU(), nn.Linear(hidden_dim, hidden_dim))
-
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        z = self.backbone
-        x = z.relu(z.bn1(z.conv1(x)))
-        x = z.maxpool(x)
-        fs = []
-        for layer in (z.layer1, z.layer2, z.layer3, z.layer4):
-            x = layer(x)
-            fs.append(x)
-        fs = [p(f) for p, f in zip(self.proj, fs)]
-        size = fs[0].shape[-2:]
-        w = self.scale_logits.softmax(0)
-        pix = self.fuse(sum(a * F.interpolate(f, size, mode="bilinear", align_corners=False) for a, f in zip(w, fs)))
-        mem = F.adaptive_avg_pool2d(pix, (self.memory_size, self.memory_size)).flatten(2).transpose(1, 2)
-        mem = mem + sine_position(x.shape[0], self.memory_size, self.memory_size, pix.shape[1], pix.device, pix.dtype)
-        q = self.query.weight[None].expand(x.shape[0], -1, -1)
-        masks = torch.einsum("bqd,bdhw->bqhw", self.mask_embed(q), pix) / (pix.shape[1] ** 0.5)
-        for dec in self.decoder:
-            q = dec(q, mem, masks)
-            masks = torch.einsum("bqd,bdhw->bqhw", self.mask_embed(q), pix) / (pix.shape[1] ** 0.5)
-        return self.class_head(q), masks
-
-
-# ---------------------------------------------------------------------------
-# Preprocessing, Windowing & Studio Background Filter
-# ---------------------------------------------------------------------------
-
-def starts(n: int, t: int, s: int) -> List[int]:
-    return list(range(0, max(1, n - t + 1), s)) + ([] if n <= t or (n - t) % s == 0 else [n - t])
-
-
-def get_hann_window(size: int) -> np.ndarray:
-    """2D Hann window for smooth probability blending across overlapping tiles."""
-    wy = 0.5 - 0.5 * np.cos(2 * np.pi * (np.arange(size) + 0.5) / size)
-    wx = 0.5 - 0.5 * np.cos(2 * np.pi * (np.arange(size) + 0.5) / size)
-    w2d = np.sqrt(np.outer(wy, wx))
-    return np.clip(w2d, 0.1, 1.0).astype(np.float32)
-
 
 def detect_board_mask(rgb: np.ndarray) -> np.ndarray:
-    """Zero-parameter deterministic filter to detect PCB board boundary and mask studio table background."""
+    """Suppress studio table pixels outside the physical PCB contour cleanly."""
     h, w = rgb.shape[:2]
     try:
         scale = max(1, max(h, w) // 512)
         small = rgb[::scale, ::scale]
-        hsv = cv2.cvtColor(small, cv2.COLOR_RGB2HSV)
-        gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
-        _, s_thresh = cv2.threshold(hsv[:, :, 1], 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        _, v_thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-        combined = cv2.bitwise_or(s_thresh, v_thresh)
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
-        closed = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, kernel, iterations=2)
-        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if contours:
-            largest = max(contours, key=cv2.contourArea)
-            mask_small = np.zeros(small.shape[:2], dtype=np.uint8)
-            cv2.drawContours(mask_small, [largest], -1, 255, thickness=-1)
-            mask = cv2.resize(mask_small, (w, h), interpolation=cv2.INTER_NEAREST) > 0
-            if 0.05 < mask.mean() < 0.98:
+        sh, sw = small.shape[:2]
+        # Sample outer 3% border pixels to estimate dominant studio table color & homogeneity
+        b = max(3, int(min(sh, sw) * 0.03))
+        border_px = np.concatenate([
+            small[:b].reshape(-1, 3), small[-b:].reshape(-1, 3),
+            small[:, :b].reshape(-1, 3), small[:, -b:].reshape(-1, 3),
+        ], axis=0)
+        bg_med = np.median(border_px, axis=0).astype(np.float32)
+        b_dist = np.linalg.norm(border_px.astype(np.float32) - bg_med[None, :], axis=1)
+        bg_mad = float(np.median(b_dist))
+        # Cropped PCB boards touching edges have heterogeneous borders -> keep full image
+        if bg_mad > 25.0:
+            return np.ones((h, w), dtype=bool)
+
+        color_dist = np.linalg.norm(small.astype(np.float32) - bg_med[None, None, :], axis=2)
+        thr = max(22.0, min(40.0, 3.0 * max(bg_mad, 6.0)))
+        dist_bin = (color_dist > thr).astype(np.uint8)
+        # Denoise isolated background specks before border flood-fill connectivity check
+        dist_clean = cv2.morphologyEx(dist_bin, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        ff = (dist_clean == 0).astype(np.uint8)
+        mask_ff = np.zeros((sh + 2, sw + 2), np.uint8)
+        for y in (0, sh - 1):
+            for x in range(0, sw, max(1, sw // 16)):
+                if ff[y, x] == 1 and mask_ff[y + 1, x + 1] == 0:
+                    cv2.floodFill(ff, mask_ff, (x, y), 2)
+        for x in (0, sw - 1):
+            for y in range(0, sh, max(1, sh // 16)):
+                if ff[y, x] == 1 and mask_ff[y + 1, x + 1] == 0:
+                    cv2.floodFill(ff, mask_ff, (x, y), 2)
+
+        fg = (ff != 2).astype(np.uint8) * 255
+        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+        cnts, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if cnts:
+            largest = max(cnts, key=cv2.contourArea)
+            mask_s = np.zeros((sh, sw), dtype=np.uint8)
+            cv2.drawContours(mask_s, [largest], -1, 255, thickness=-1)
+            mask_s = cv2.dilate(mask_s, np.ones((5, 5), np.uint8), iterations=1)
+            mask = cv2.resize(mask_s, (w, h), interpolation=cv2.INTER_NEAREST) > 0
+            if 0.08 < mask.mean() < 0.90:
                 return mask
     except Exception:
         pass
     return np.ones((h, w), dtype=bool)
 
 
-def load_model(path: str | Path, device: torch.device) -> Tuple[nn.Module, Dict[str, Any]]:
-    """Load model checkpoint with dual architecture support and strict parameter audit."""
-    c = torch.load(str(path), map_location="cpu", weights_only=False)
-    state_dict = c.get("state_dict", c)
-
-    # Detect architecture based on state_dict keys
-    has_pixel_decoder = any("pixel_decoder" in k for k in state_dict.keys())
-    has_transformer = any("transformer_decoder" in k for k in state_dict.keys())
-
-    if has_pixel_decoder or has_transformer:
-        # CompactMask2Former
-        q_count = 150
-        if "transformer_decoder.query_embed.weight" in state_dict:
-            q_count = state_dict["transformer_decoder.query_embed.weight"].shape[0]
-        model = CompactMask2Former(num_classes=NUM_CLASSES, num_queries=q_count, hidden_dim=256, num_layers=6, use_halo=True)
-        model.load_state_dict(state_dict, strict=False)
-    else:
-        # Legacy Student
-        cfg = c.get("model_config", {"num_classes": 25, "num_queries": 100, "hidden_dim": 256, "decoder_layers": 6})
-        model = LegacyStudent(**cfg)
-        model.load_state_dict(state_dict, strict=True)
-
-    count = sum(p.numel() for p in model.parameters())
-    if count > 23600000:
-        raise ValueError(f"Inference parameter cap exceeded: {count:,} > 23,600,000")
-
-    return model.to(device).eval(), c
+def tile_starts(n: int, t: int, s: int) -> List[int]:
+    if n <= t:
+        return [0]
+    res = list(range(0, n - t + 1, s))
+    if res[-1] != n - t:
+        res.append(n - t)
+    return res
 
 
-def compute_gradcam(
-    model: nn.Module,
-    rgb_crop: np.ndarray,
+def get_hann_window(size: int) -> np.ndarray:
+    wy = 0.5 - 0.5 * np.cos(2.0 * math.pi * (np.arange(size) + 0.5) / size)
+    wx = 0.5 - 0.5 * np.cos(2.0 * math.pi * (np.arange(size) + 0.5) / size)
+    return np.clip(np.sqrt(np.outer(wy, wx)), 0.1, 1.0).astype(np.float32)
+
+
+def compute_semantic_gradcam(
+    model: CompactMask2Former,
+    rgb_tile: np.ndarray,
     device: torch.device,
     target_class: int,
-    query_idx: int,
+    threshold: float = 0.25,
 ) -> np.ndarray:
-    """Compute true differentiable Grad-CAM on spatial feature map."""
-    H, W = rgb_crop.shape[:2]
-    inp = torch.from_numpy(rgb_crop.transpose(2, 0, 1)).unsqueeze(0).to(device).float() / 255.0
-    # ImageNet normalization
+    """True differentiable semantic Grad-CAM: d(sum_{(h,w) in Omega_c*} S_c*(h, w)) / d(mask_features_out)."""
+    H, W = rgb_tile.shape[:2]
     mean = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
     std = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
-    inp = (inp - mean) / std
-    inp.requires_grad_(True)
+    ten = ((torch.from_numpy(rgb_tile.transpose(2, 0, 1)).unsqueeze(0).to(device).float() / 255.0) - mean) / std
+    ten.requires_grad_(True)
 
-    activation = {}
-    def hook_fn(module, input, output):
-        activation["features"] = output
-        output.register_hook(lambda grad: activation.update({"grad": grad}))
+    cap: Dict[str, torch.Tensor] = {}
+    def _cam_hook(_m, _inp, out):
+        cap["feat"] = out
+        out.register_hook(lambda g: cap.update({"grad": g}))
 
-    # Hook feature layer (pixel decoder mask features or backbone layer4)
-    hook_handle = None
-    if hasattr(model, "pixel_decoder"):
-        hook_handle = model.pixel_decoder.mask_features_conv.conv.register_forward_hook(hook_fn)
-    elif hasattr(model, "backbone") and hasattr(model.backbone, "layer4"):
-        hook_handle = model.backbone.layer4.register_forward_hook(hook_fn)
+    handle = model.pixel_decoder.mask_features_out.register_forward_hook(_cam_hook)
+    model.zero_grad(set_to_none=True)
+    logits, masks = model(ten)
+    probs = logits[0].softmax(dim=-1)[:, 1:26]
+    masks_up = F.interpolate(masks[0:1], size=(H, W), mode="bilinear", align_corners=False)[0].sigmoid()
+    sem = torch.einsum("qc,qhw->chw", probs, masks_up)
+    sem = sem / sem.sum(dim=0, keepdim=True).clamp(min=1.0)
+    c_idx = target_class - 1
+    pred_region = (sem.argmax(dim=0) == c_idx) & (sem[c_idx] >= threshold)
+    score = sem[c_idx][pred_region].sum() if pred_region.any() else sem[c_idx].sum()
+    score.backward()
+    handle.remove()
 
-    model.zero_grad()
-    logits, masks = model(inp)
-
-    # Target scalar score for differentiable Grad-CAM
-    cls_score = logits[0, query_idx, target_class]
-    mask_score = masks[0, query_idx].sigmoid().mean()
-    target_scalar = cls_score + mask_score
-    target_scalar.backward()
-
-    if hook_handle:
-        hook_handle.remove()
-
-    if "features" not in activation or "grad" not in activation:
-        return np.zeros((H, W), dtype=np.float32)
-
-    feat = activation["features"]  # (1, C, H', W')
-    grad = activation["grad"]      # (1, C, H', W')
-    weights = grad.mean(dim=(-2, -1), keepdim=True)  # (1, C, 1, 1)
-    cam = F.relu((weights * feat).sum(dim=1, keepdim=True))  # (1, 1, H', W')
-    cam_up = F.interpolate(cam, size=(H, W), mode="bilinear", align_corners=False)
-    cam_np = cam_up.squeeze().detach().cpu().numpy()
-
-    c_min, c_max = cam_np.min(), cam_np.max()
-    if c_max > c_min:
-        cam_np = (cam_np - c_min) / (c_max - c_min + 1e-8)
-    return cam_np
+    feat, grad = cap["feat"], cap["grad"]
+    wts = grad.mean(dim=(-2, -1), keepdim=True)
+    cam = F.relu((wts * feat).sum(dim=1, keepdim=True))
+    cam_np = F.interpolate(cam, size=(H, W), mode="bilinear", align_corners=False).squeeze().detach().cpu().numpy()
+    mn, mx = float(cam_np.min()), float(cam_np.max())
+    return (cam_np - mn) / (mx - mn + 1e-8) if mx > mn else np.zeros((H, W), dtype=np.float32)
 
 
-# ---------------------------------------------------------------------------
-# Main CLI
-# ---------------------------------------------------------------------------
-
-def main():
-    p = argparse.ArgumentParser(description="Standalone Semantic Segmentation Inference")
-    p.add_argument("--checkpoint", required=True, help="Path to best_semantic.ckpt")
-    p.add_argument("--images", required=True, help="Path to input DSLR image or directory")
-    p.add_argument("--out", required=True, help="Directory to save prediction results")
-    p.add_argument("--device", default="auto", help="Compute device ('cuda:0', 'cpu', 'auto')")
-    p.add_argument("--threshold", type=float, default=None, help="Confidence threshold (defaults to checkpoint value or 0.25)")
-    p.add_argument("--tile-size", type=int, default=1024, help="Tile resolution")
-    p.add_argument("--stride", type=int, default=768, help="Sliding window stride (256px overlap)")
-    p.add_argument("--suppress-background", action="store_true", default=True, help="Suppress table background outside PCB")
-    p.add_argument("--gradcam", action="store_true", help="Generate differentiable Grad-CAM heatmaps")
+def main() -> None:
+    p = argparse.ArgumentParser(description="Standalone Semantic Segmentation Inference (Q1)")
+    p.add_argument("--checkpoint", required=True)
+    p.add_argument("--images", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--device", default="auto")
+    p.add_argument("--threshold", type=float, default=None)
+    p.add_argument("--tile-size", type=int, default=1024)
+    p.add_argument("--stride", type=int, default=768)
+    p.add_argument("--no-suppress-background", action="store_true")
+    p.add_argument("--gradcam", action="store_true")
     args = p.parse_args()
 
-    started_unix = time.time()
-
-    # Device
-    dev_str = args.device
-    if dev_str == "auto":
-        dev_str = "cuda:0" if torch.cuda.is_available() else "cpu"
+    t_start = time.time()
+    dev_str = ("cuda:0" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
     device = torch.device(dev_str)
-
     ckpt_path = Path(args.checkpoint)
-    if not ckpt_path.is_file():
-        raise FileNotFoundError(f"Checkpoint not found at: {ckpt_path}")
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
 
-    # Compute model SHA256
-    model_sha256 = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
+    cfg = ckpt.get("model_config")
+    if not cfg:
+        raise ValueError("Checkpoint missing required `model_config` dict for standalone reconstruction.")
+    model = build_standalone_model(cfg)
+    model.load_state_dict(ckpt["state_dict"], strict=True)
+    model.to(device).eval()
 
-    # Load model
-    model, ckpt_dict = load_model(ckpt_path, device)
-    params_inf = sum(p.numel() for p in model.parameters())
+    p_inf = sum(param.numel() for param in model.parameters())
+    if p_inf > P_MAX_CEILING:
+        raise ValueError(f"Parameter ceiling violated: {p_inf:,} > {P_MAX_CEILING:,}")
 
-    meta = ckpt_dict.get("metadata", {})
-    class_thresholds = meta.get("class_thresholds")
-    default_thresh = float(meta.get("threshold", 0.25) if args.threshold is None else args.threshold)
+    meta = ckpt.get("metadata", {})
+    default_tau = float(meta.get("threshold", 0.25) if args.threshold is None else args.threshold)
+    cls_taus = None if args.threshold is not None else meta.get("class_thresholds")
 
-    # Input images
-    src_path = Path(args.images)
-    if src_path.is_file():
-        image_files = [src_path]
-    elif src_path.is_dir():
-        image_files = sorted(
-            [p for p in src_path.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp")]
-        )
-    else:
-        raise FileNotFoundError(f"Input path does not exist: {src_path}")
-
+    src = Path(args.images)
+    if not src.exists():
+        raise FileNotFoundError(f"Input image/directory not found: {src}")
+    img_files = [src] if src.is_file() else sorted(
+        x for x in src.iterdir() if x.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp")
+    )
+    if not img_files:
+        raise FileNotFoundError(f"No images (.jpg/.jpeg/.png/.bmp) found under: {src}")
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Save visual class legend
-    legend_img = Image.new("RGB", (360, 25 * 24 + 10), (255, 255, 255))
-    ld = ImageDraw.Draw(legend_img)
-    for i, (name, col) in enumerate(zip(CLASSES, DISPLAY_RGB.tolist())):
-        ld.rectangle((6, i * 24 + 4, 26, i * 24 + 22), fill=tuple(map(int, col)))
-        ld.text((34, i * 24 + 6), f"{i + 1}: {name}", fill=(0, 0, 0))
-    legend_img.save(out_dir / "class_legend.png")
+    # Save canonical color legend
+    leg = Image.new("RGB", (360, 25 * 24 + 10), (255, 255, 255))
+    draw = ImageDraw.Draw(leg)
+    for i, (nm, col) in enumerate(zip(CLASSES, DISPLAY_RGB.tolist())):
+        draw.rectangle((6, i * 24 + 4, 26, i * 24 + 22), fill=tuple(map(int, col)))
+        draw.text((34, i * 24 + 6), f"{i + 1}: {nm}", fill=(0, 0, 0))
+    leg.save(out_dir / "class_legend.png")
 
-    hann_win = get_hann_window(args.tile_size)
+    hann = get_hann_window(args.tile_size)
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
     tested_boards = []
 
-    print(f"=== Running Semantic Segmentation Inference ===")
-    print(f"Model parameters: {params_inf:,} | Checkpoint: {ckpt_path}")
-    print(f"Processing {len(image_files)} image(s)...")
-
-    for img_idx, img_file in enumerate(image_files, 1):
+    for img_file in img_files:
         stem = img_file.stem
-        rgb_raw = np.asarray(Image.open(img_file).convert("RGB"))
-        h, w = rgb_raw.shape[:2]
+        rgb = np.asarray(Image.open(img_file).convert("RGB"))
+        h, w = rgb.shape[:2]
         tested_boards.append({"board_id": stem, "image_dimensions": [h, w]})
 
-        # Studio table background suppression
-        board_mask = detect_board_mask(rgb_raw) if args.suppress_background else np.ones((h, w), dtype=bool)
-
-        # 25-class semantic probability voting accumulator
+        bmask = np.ones((h, w), dtype=bool) if args.no_suppress_background else detect_board_mask(rgb)
         votes = np.zeros((NUM_CLASSES, h, w), dtype=np.float32)
-        weight = np.zeros((h, w), dtype=np.float32)
+        wt_sum = np.zeros((h, w), dtype=np.float32)
+        best_cam = None
 
-        best_cam_candidate = None
-
-        # Mean/Std for normalization
-        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-
-        for y in starts(h, args.tile_size, args.stride):
-            for x in starts(w, args.tile_size, args.stride):
-                crop = rgb_raw[y : min(y + args.tile_size, h), x : min(x + args.tile_size, w)]
+        for y in tile_starts(h, args.tile_size, args.stride):
+            for x in tile_starts(w, args.tile_size, args.stride):
+                crop = rgb[y : min(y + args.tile_size, h), x : min(x + args.tile_size, w)]
                 ch, cw = crop.shape[:2]
-
-                tile_pad = np.zeros((args.tile_size, args.tile_size, 3), dtype=np.uint8)
-                tile_pad[:ch, :cw] = crop
-
-                # Normalize tile
-                tile_norm = (tile_pad.astype(np.float32) / 255.0 - mean) / std
-                ten = torch.from_numpy(tile_norm.transpose(2, 0, 1)).unsqueeze(0).to(device)
+                pad = np.full((args.tile_size, args.tile_size, 3), 114, dtype=np.uint8)
+                pad[:ch, :cw] = crop
+                ten = torch.from_numpy(((pad.astype(np.float32) / 255.0 - mean) / std).transpose(2, 0, 1)).unsqueeze(0).to(device)
 
                 with torch.inference_mode():
                     logits, masks = model(ten)
-                    # Class probabilities for 25 classes (1..25, ignoring no-object class 0)
-                    scores = logits[0].softmax(dim=-1)[:, 1:26]  # (Q, 25)
-                    # Upsample masks
-                    probs = F.interpolate(masks[0:1], size=(args.tile_size, args.tile_size), mode="bilinear", align_corners=False)[0].sigmoid()  # (Q, H, W)
-                    # S_c(h,w) = sum_q P_q(c) * M_q(h,w)
-                    sem_tile = torch.einsum("qc,qhw->chw", scores, probs)  # (25, H, W)
+                    probs = logits[0].softmax(dim=-1)[:, 1:26]
+                    masks_up = F.interpolate(masks[0:1], size=(args.tile_size, args.tile_size), mode="bilinear", align_corners=False)[0].sigmoid()
+                    sem_tile = torch.einsum("qc,qhw->chw", probs, masks_up)
+                    sem_tile = sem_tile / sem_tile.sum(dim=0, keepdim=True).clamp(min=1.0)
+                    if args.gradcam:
+                        tile_bm = torch.from_numpy(bmask[y : y + ch, x : x + cw]).to(device)
+                        sem_valid = sem_tile[:, :ch, :cw] * tile_bm.unsqueeze(0)
+                        t_conf, t_cls = sem_valid.max(dim=0)
+                        t_cid = int(t_cls[t_conf.argmax().item() // cw, t_conf.argmax().item() % cw].item()) + 1 if t_conf.max().item() > 0 else 1
+                        c_mask = (t_cls == (t_cid - 1)) & (t_conf >= default_tau)
+                        c_score = float(sem_valid[t_cid - 1][c_mask].sum().item())
+                        if best_cam is None or c_score > best_cam[0]:
+                            best_cam = (c_score, float(t_conf.max().item()), x, y, t_cid, pad)
 
-                    # Grad-CAM selection candidate
-                    qconf, qclass = scores.max(dim=-1)
-                    best_q = int(qconf.argmax())
-                    if args.gradcam and (best_cam_candidate is None or float(qconf[best_q]) > best_cam_candidate[0]):
-                        best_cam_candidate = (float(qconf[best_q]), x, y, int(qclass[best_q]) + 1, best_q, tile_pad)
+                tw = hann[:ch, :cw]
+                votes[:, y : y + ch, x : x + cw] += sem_tile[:, :ch, :cw].cpu().numpy() * tw
+                wt_sum[y : y + ch, x : x + cw] += tw
 
-                sem_np = sem_tile[:, :ch, :cw].cpu().numpy()
-                tile_w = hann_win[:ch, :cw]
-                votes[:, y : y + ch, x : x + cw] += sem_np * tile_w
-                weight[y : y + ch, x : x + cw] += tile_w
-
-        # Normalize accumulated votes
-        np.divide(votes, np.maximum(weight[None], 1e-5), out=votes)
-        pred_map = votes.argmax(axis=0).astype(np.uint8) + 1  # 1..25
+        np.divide(votes, np.maximum(wt_sum[None], 1e-5), out=votes)
+        pred_map = votes.argmax(axis=0).astype(np.uint8) + 1
         conf_map = votes.max(axis=0)
 
-        # Apply score thresholds
-        if args.threshold is not None or class_thresholds is None:
-            pred_map[conf_map < default_thresh] = BACKGROUND_ID
-        else:
+        if cls_taus is not None:
             for cid in range(1, NUM_CLASSES + 1):
-                c_thresh = float(class_thresholds.get(str(cid), default_thresh))
-                mask_c = (pred_map == cid)
-                pred_map[mask_c & (conf_map < c_thresh)] = BACKGROUND_ID
+                t_c = float(cls_taus.get(str(cid), default_tau))
+                pred_map[(pred_map == cid) & (conf_map < t_c)] = BACKGROUND_ID
+        else:
+            pred_map[conf_map < default_tau] = BACKGROUND_ID
+        pred_map[~bmask] = BACKGROUND_ID
 
-        # Apply studio table background suppression
-        pred_map[~board_mask] = BACKGROUND_ID
+        Image.fromarray(rgb).save(out_dir / f"{stem}_rgb.png")
+        black = np.zeros_like(rgb)
+        fg = pred_map > 0
+        black[fg] = DISPLAY_RGB[pred_map[fg] - 1]
+        Image.fromarray(black).save(out_dir / f"{stem}_black_masks.png")
 
-        # 1. <board_id>_rgb.png
-        Image.fromarray(rgb_raw).save(out_dir / f"{stem}_rgb.png")
-
-        # 2. <board_id>_black_masks.png (pure (0,0,0) black background)
-        black_canvas = np.zeros_like(rgb_raw)
-        valid = pred_map > 0
-        black_canvas[valid] = DISPLAY_RGB[pred_map[valid] - 1]
-        Image.fromarray(black_canvas).save(out_dir / f"{stem}_black_masks.png")
-
-        # 3. <board_id>_overlay.png
-        alpha = 0.45
-        overlay = (rgb_raw.astype(np.float32) * (1.0 - alpha) + black_canvas.astype(np.float32) * alpha).clip(0, 255).astype(np.uint8)
-        overlay[~valid] = rgb_raw[~valid]
+        overlay = (0.55 * rgb.astype(np.float32) + 0.45 * black.astype(np.float32)).clip(0, 255).astype(np.uint8)
+        overlay[~fg] = rgb[~fg]
         Image.fromarray(overlay).save(out_dir / f"{stem}_overlay.png")
 
-        # 4. <board_id>_gradcam.png
-        if args.gradcam and best_cam_candidate is not None:
-            score_val, gx, gy, g_cid, g_q, g_tile = best_cam_candidate
-            cam_crop = compute_gradcam(model, g_tile, device, g_cid, g_q)
-            full_cam = np.zeros((h, w), dtype=np.float32)
+        grad_info = None
+        if args.gradcam and best_cam is not None:
+            _area_sc, peak_p, gx, gy, g_cid, g_tile = best_cam
+            t_c = float(cls_taus.get(str(g_cid), default_tau)) if cls_taus else default_tau
+            cam = compute_semantic_gradcam(model, g_tile, device, g_cid, threshold=t_c)
             gh, gw = min(args.tile_size, h - gy), min(args.tile_size, w - gx)
-            full_cam[gy : gy + gh, gx : gx + gw] = cam_crop[:gh, :gw]
+            hmap = cv2.cvtColor(cv2.applyColorMap((cam[:gh, :gw] * 255).astype(np.uint8), cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
+            gvis = rgb.copy()
+            gvis[gy : gy + gh, gx : gx + gw] = (
+                0.5 * rgb[gy : gy + gh, gx : gx + gw].astype(np.float32) + 0.5 * hmap.astype(np.float32)
+            ).clip(0, 255).astype(np.uint8)
+            cv2.rectangle(gvis, (gx, gy), (gx + gw - 1, gy + gh - 1), (255, 255, 255), 2)
+            Image.fromarray(gvis).save(out_dir / f"{stem}_gradcam.png")
+            grad_info = {
+                "hooked_layer": "pixel_decoder.mask_features_out",
+                "score_function": "sum_{(h,w) in Omega_c*} S_c*(h, w)",
+                "class": CLASSES[g_cid - 1],
+                "tile_xy": [gx, gy],
+                "peak_confidence": round(peak_p, 4),
+            }
 
-            # Apply colormap
-            heat_uint8 = (full_cam * 255).astype(np.uint8)
-            heatmap = cv2.applyColorMap(heat_uint8, cv2.COLORMAP_JET)
-            heatmap_rgb = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
-            gradcam_vis = (0.5 * rgb_raw.astype(np.float32) + 0.5 * heatmap_rgb.astype(np.float32)).clip(0, 255).astype(np.uint8)
-            Image.fromarray(gradcam_vis).save(out_dir / f"{stem}_gradcam.png")
+        counts = {CLASSES[c - 1]: int((pred_map == c).sum()) for c in range(1, NUM_CLASSES + 1)}
+        mean_conf = float(conf_map[fg].mean()) if fg.any() else 0.0
+        (out_dir / f"{stem}_semantic.json").write_text(json.dumps({
+            "board_id": stem,
+            "image_dimensions": [h, w],
+            "counts": counts,
+            "foreground_fraction": round(float(fg.mean()), 4),
+            "mean_confidence": round(mean_conf, 4),
+            "threshold": default_tau,
+            "class_thresholds_used": cls_taus is not None,
+            "gradcam": grad_info,
+        }, indent=2))
+        print(f"Processed semantic: {stem} ({w}x{h}) | fg={fg.mean()*100:.1f}% | mean_conf={mean_conf:.3f}")
 
-        print(f"[{img_idx}/{len(image_files)}] Processed: {stem} ({w}x{h})")
-
-    finished_unix = time.time()
-
-    # run_manifest.json
     manifest = {
         "task": "semantic",
         "tested_boards": tested_boards,
-        "model_sha256": model_sha256,
-        "params_inference": params_inf,
-        "threshold": default_thresh,
+        "model_sha256": sha,
+        "params_inference": p_inf,
+        "threshold": default_tau,
         "command": sys.argv,
         "device": dev_str,
         "python": platform.python_version(),
         "torch": torch.__version__,
         "numpy": np.__version__,
-        "started_unix": started_unix,
-        "finished_unix": finished_unix,
+        "started_unix": t_start,
+        "finished_unix": time.time(),
         "target_labels_used": False,
     }
-    manifest_file = out_dir / "run_manifest.json"
-    manifest_file.write_text(json.dumps(manifest, indent=2))
-    print(f"\nSemantic inference complete! Results saved to: {out_dir}")
-    print(f"Manifest written to: {manifest_file}")
+    (out_dir / "run_manifest.json").write_text(json.dumps(manifest, indent=2))
 
 
 if __name__ == "__main__":

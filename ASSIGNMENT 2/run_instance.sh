@@ -37,6 +37,14 @@ while [[ $# -gt 0 ]]; do
             EXTRA_ARGS+=(--threshold "$2")
             shift 2
             ;;
+        --min-gradcam)
+            EXTRA_ARGS+=(--min-gradcam "$2")
+            shift 2
+            ;;
+        --min-gradcam-boards)
+            EXTRA_ARGS+=(--min-gradcam-boards "$2")
+            shift 2
+            ;;
         *)
             EXTRA_ARGS+=("$1")
             shift

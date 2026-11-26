@@ -1,137 +1,155 @@
 #!/usr/bin/env bash
-# run_ablation.sh — Train all 3 student model ablation runs (Runs 1, 2, 3)
-#
-# Usage:
-#   bash scripts/run_ablation.sh [--tiles-dir PATH] [--epochs N] [--device DEVICE]
-#
-# Runs:
-#   Run 1: Vanilla Mask2Former (use_halo=False, uniform CE, no boundary loss)
-#   Run 2: Compact ablation (hidden_dim=128)
-#   Run 3: Full final model  (use_halo=True, Seesaw, Boundary loss)
-#
-# Note: Run 0 (Assignment-I baseline) is a separate model (see README.md).
-
+# run_ablation.sh — Stage E3 Controlled Ablation Suite (Runs 0..3) + Calibration
 set -e
 
-TILES_DIR="${TILES_DIR:-data/prepared_tiles}"
-EPOCHS="${EPOCHS:-60}"
+TILES_DIR="${TILES_DIR:-data/prepared_tiles_v2}"
+EPOCHS="${EPOCHS:-80}"
 BATCH="${BATCH:-2}"
 EFFECTIVE_BATCH="${EFFECTIVE_BATCH:-8}"
 DEVICE="${DEVICE:-auto}"
-NUM_QUERIES="${NUM_QUERIES:-150}"
-LR="${LR:-1e-4}"
-BACKBONE_LR="${BACKBONE_LR:-1e-5}"
-WEIGHT_DECAY="${WEIGHT_DECAY:-0.05}"
+BACKBONE="${BACKBONE:-convnext_pico}"
+PIXEL_DECODER="${PIXEL_DECODER:-bifpn_context}"
+ASGT1_WEIGHTS="${ASGT1_WEIGHTS:-}"
+ALLOW_SKIP_RUN0="${ALLOW_SKIP_RUN0:-0}"
+WITH_SINGLE_FACTOR="${WITH_SINGLE_FACTOR:-0}"
 
-# Parse optional CLI overrides
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --tiles-dir)       TILES_DIR="$2";       shift 2 ;;
-        --epochs)          EPOCHS="$2";          shift 2 ;;
-        --batch-size)      BATCH="$2";           shift 2 ;;
-        --effective-batch) EFFECTIVE_BATCH="$2"; shift 2 ;;
-        --device)          DEVICE="$2";          shift 2 ;;
-        --num-queries)     NUM_QUERIES="$2";     shift 2 ;;
+        --tiles-dir)           TILES_DIR="$2";       shift 2 ;;
+        --epochs)              EPOCHS="$2";          shift 2 ;;
+        --batch-size)          BATCH="$2";           shift 2 ;;
+        --effective-batch)     EFFECTIVE_BATCH="$2"; shift 2 ;;
+        --device)              DEVICE="$2";          shift 2 ;;
+        --backbone)            BACKBONE="$2";        shift 2 ;;
+        --pixel-decoder)       PIXEL_DECODER="$2";   shift 2 ;;
+        --asgt1-weights)       ASGT1_WEIGHTS="$2";   shift 2 ;;
+        --allow-skip-run0)     ALLOW_SKIP_RUN0=1;    shift ;;
+        --with-single-factor)  WITH_SINGLE_FACTOR=1; shift ;;
         *) echo "Unknown arg: $1"; shift ;;
     esac
 done
 
 PYTHON="${PYTHON:-python3}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+REPO_ROOT="$(dirname "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")"
 cd "$REPO_ROOT"
 
-echo "============================================================"
-echo " CSF425 Assignment II — Student Ablation Training"
-echo "============================================================"
-echo " Tiles Dir:         $TILES_DIR"
-echo " Epochs:            $EPOCHS"
-echo " Step Batch Size:   $BATCH"
-echo " Effective Batch:   $EFFECTIVE_BATCH"
-echo " Num Queries:       $NUM_QUERIES"
-echo " Device:            $DEVICE"
-echo "============================================================"
-
-COMMON_ARGS=(
-    --tiles-dir "$TILES_DIR"
-    --epochs    "$EPOCHS"
-    --batch-size "$BATCH"
-    --effective-batch-size "$EFFECTIVE_BATCH"
-    --device    "$DEVICE"
-    --num-queries "$NUM_QUERIES"
-    --lr "$LR"
-    --backbone-lr "$BACKBONE_LR"
-    --weight-decay "$WEIGHT_DECAY"
-)
-
-# --- Run 1: Vanilla Mask2Former ---
-echo ""
-echo "[Run 1/3] Vanilla Mask2Former (use_halo=False, uniform CE, no boundary loss)"
-$PYTHON scripts/train_student.py --run 1 "${COMMON_ARGS[@]}" \
-    || { echo "[Error] Run 1 failed!"; exit 1; }
-echo "[Run 1] Complete."
-
-# --- Run 2: Compact Ablation (hidden_dim=128) ---
-echo ""
-echo "[Run 2/3] Compact Ablation (hidden_dim=128)"
-$PYTHON scripts/train_student.py --run 2 "${COMMON_ARGS[@]}" \
-    || { echo "[Error] Run 2 failed!"; exit 1; }
-echo "[Run 2] Complete."
-
-# --- Run 3: Full Final Model ---
-echo ""
-echo "[Run 3/3] Full Final Model (use_halo=True, Seesaw, Boundary)"
-$PYTHON scripts/train_student.py --run 3 "${COMMON_ARGS[@]}" \
-    || { echo "[Error] Run 3 failed!"; exit 1; }
-echo "[Run 3] Complete."
-
-# --- Copy best full model checkpoint ---
-if [ -f checkpoints/best_run3_full.ckpt ]; then
-    cp checkpoints/best_run3_full.ckpt checkpoints/best_semantic.ckpt
-    cp checkpoints/best_run3_full.ckpt checkpoints/best_instance.ckpt
-    cp checkpoints/best_run3_full.ckpt checkpoints/best_segment.ckpt
-    echo "Copied Run 3 (best_run3_full.ckpt) → best_semantic.ckpt, best_instance.ckpt, best_segment.ckpt"
+if [ -z "$ASGT1_WEIGHTS" ]; then
+    for cand in \
+        "../ASSIGNMENT 1/checkpoints/supporting/trial_1_yolov8s_seg.pt" \
+        "checkpoints/trial_1_yolov8s_seg.pt" \
+        "weights/trial_1_yolov8s_seg.pt"
+    do
+        if [ -f "$cand" ]; then
+            ASGT1_WEIGHTS="$cand"
+            break
+        fi
+    done
 fi
 
-# --- Aggregate stats into semantic_stats.json and instance_stats.json ---
-$PYTHON - <<'PYEOF'
+COMMON=(
+    --tiles-dir "$TILES_DIR"
+    --batch-size "$BATCH"
+    --effective-batch-size "$EFFECTIVE_BATCH"
+    --device "$DEVICE"
+    --backbone "$BACKBONE"
+    --pixel-decoder "$PIXEL_DECODER"
+)
+
+echo "=== [Run 0/3] Ported Assignment-I Baseline (YOLOv8s-seg <= 23.6M) ==="
+if [ -n "$ASGT1_WEIGHTS" ] && [ -f "$ASGT1_WEIGHTS" ]; then
+    if ! $PYTHON scripts/eval_asgt1_baseline.py \
+        --weights "$ASGT1_WEIGHTS" \
+        --tiles-dir "$TILES_DIR" \
+        --out checkpoints/run0_asgt1_stats.json \
+        --device "$DEVICE"; then
+        if [ "$ALLOW_SKIP_RUN0" = "1" ]; then
+            echo "[WARN] Run 0 baseline evaluation failed; continuing because --allow-skip-run0 was set."
+        else
+            echo "ERROR: Run 0 Assignment-I baseline evaluation failed (pass --allow-skip-run0 to override)." >&2
+            exit 1
+        fi
+    fi
+else
+    if [ "$ALLOW_SKIP_RUN0" = "1" ]; then
+        echo "[WARN] Assignment-I baseline weights not found; skipping Run 0 (--allow-skip-run0 enabled)."
+    else
+        echo "ERROR: Assignment-I baseline weights ('trial_1_yolov8s_seg.pt') not found." >&2
+        echo "Checked '../ASSIGNMENT 1/checkpoints/supporting/trial_1_yolov8s_seg.pt', 'checkpoints/', and 'weights/'." >&2
+        echo "Pass '--asgt1-weights PATH' or explicitly pass '--allow-skip-run0' to skip Run 0." >&2
+        exit 1
+    fi
+fi
+
+echo "=== [Run 1/3] Standard Static Mask2Former Baseline ==="
+$PYTHON scripts/train_student.py --run 1 --epochs "$EPOCHS" "${COMMON[@]}"
+$PYTHON scripts/calibrate_and_eval.py \
+    --checkpoint checkpoints/best_run1_vanilla.ckpt \
+    --tiles-dir "$TILES_DIR" \
+    --device "$DEVICE" \
+    --stats-only \
+    --out-run-stats checkpoints/run1_vanilla_stats.json
+
+echo "=== [Run 2/3] Re-Engineered Bundle (Static Query: Halo + Seesaw_fg + PointRend + Boundary) ==="
+$PYTHON scripts/train_student.py --run 2 --epochs "$EPOCHS" "${COMMON[@]}"
+$PYTHON scripts/calibrate_and_eval.py \
+    --checkpoint checkpoints/best_run2_ablate_static_query.ckpt \
+    --tiles-dir "$TILES_DIR" \
+    --device "$DEVICE" \
+    --stats-only \
+    --out-run-stats checkpoints/run2_ablate_static_query_stats.json
+
+if [ "$WITH_SINGLE_FACTOR" = "1" ]; then
+    echo "=== [Stage E2] Optional Single-Factor Controlled Isolations (vs Run 2/3) ==="
+    for spec in \
+        "run2b_no_halo:--run 2 --no-halo" \
+        "run2c_ce:--run 2 --cls-loss ce" \
+        "run2d_no_bnd:--run 2 --boundary-weight 0.0" \
+        "run2e_no_pointrend:--run 2 --no-pointrend"
+    do
+        RNAME="${spec%%:*}"
+        RFLAGS="${spec#*:}"
+        $PYTHON scripts/train_student.py $RFLAGS --run-name "$RNAME" --epochs "$EPOCHS" "${COMMON[@]}"
+        $PYTHON scripts/calibrate_and_eval.py \
+            --checkpoint "checkpoints/best_${RNAME}.ckpt" \
+            --tiles-dir "$TILES_DIR" \
+            --device "$DEVICE" \
+            --stats-only \
+            --out-run-stats "checkpoints/${RNAME}_stats.json"
+    done
+fi
+
+echo "=== [Run 3/3] Full PCB-Mask2Former-v2 (+ Two-Stage Spatial Query Init & loss_enc) ==="
+$PYTHON scripts/train_student.py --run 3 --epochs "$EPOCHS" "${COMMON[@]}"
+$PYTHON scripts/calibrate_and_eval.py \
+    --checkpoint checkpoints/best_run3_full.ckpt \
+    --tiles-dir "$TILES_DIR" \
+    --device "$DEVICE" \
+    --stats-only \
+    --out-run-stats checkpoints/run3_full_stats.json
+
+WINNER_CKPT=$($PYTHON - <<'EOF'
 import json
 from pathlib import Path
+cands = [
+    ("checkpoints/run1_vanilla_stats.json", "checkpoints/best_run1_vanilla.ckpt"),
+    ("checkpoints/run2_ablate_static_query_stats.json", "checkpoints/best_run2_ablate_static_query.ckpt"),
+    ("checkpoints/run3_full_stats.json", "checkpoints/best_run3_full.ckpt"),
+]
+best_u, best_c = -1.0, "checkpoints/best_run3_full.ckpt"
+for sp, cp in cands:
+    if Path(sp).is_file() and Path(cp).is_file():
+        u = float(json.loads(Path(sp).read_text())["val_metrics"]["utility_joint"])
+        if u > best_u:
+            best_u, best_c = u, cp
+print(best_c)
+EOF
+)
+echo "=== Source-Val Calibration & Final Winner Export ($WINNER_CKPT) ==="
+$PYTHON scripts/calibrate_and_eval.py \
+    --checkpoint "$WINNER_CKPT" \
+    --tiles-dir "$TILES_DIR" \
+    --device "$DEVICE"
 
-ckpt = Path("checkpoints")
-runs = []
-for run_id in [1, 2, 3]:
-    name = {1: "run1_vanilla", 2: "run2_compact", 3: "run3_full"}[run_id]
-    sf = ckpt / f"{name}_stats.json"
-    if sf.is_file():
-        runs.append(json.loads(sf.read_text()))
-
-semantic_stats = {
-    "metric": "macro_F1^ps and mIoU^ps on source val set (non-ignored pixels)",
-    "ignore_index": 255,
-    "background_contributes_to_FP": True,
-    "runs": [{"run_id": r["run_id"], "run_name": r["run_name"],
-               "params_inference": r["params_inference"],
-               "use_halo": r["use_halo"], "hidden_dim": r["hidden_dim"],
-               "macro_F1": r.get("best_macro_f1", 0.0),
-               "mIoU": r.get("best_mIoU", 0.0),
-               "utility_C1": r.get("best_utility_C1", 0.0)} for r in runs]
-}
-instance_stats = {
-    "metric": "AP_50^ps and mAP_50:95^ps on source val set",
-    "note": "Computed after full training via diagnostic_metrics.py",
-    "runs": [{"run_id": r["run_id"], "run_name": r["run_name"],
-               "params_inference": r["params_inference"]} for r in runs]
-}
-
-Path("semantic_stats.json").write_text(json.dumps(semantic_stats, indent=2))
-Path("instance_stats.json").write_text(json.dumps(instance_stats, indent=2))
-print("Wrote semantic_stats.json and instance_stats.json")
-PYEOF
-
-echo ""
-echo "============================================================"
-echo " Ablation Training Complete!"
-echo " Checkpoints saved to: checkpoints/"
-echo " Stats:  semantic_stats.json  instance_stats.json"
-echo "============================================================"
+$PYTHON scripts/export_step4_winner.py --verify-only
+$PYTHON scripts/plot_results.py
+echo "=== Ablation Suite Complete ==="

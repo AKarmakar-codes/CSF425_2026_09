@@ -9,15 +9,18 @@ taxonomy:
   ignore_id: 255
 
 model:
-  architecture: compact_masked_query_transformer_v2
-  backbone: resnet18
+  architecture: pcb_mask2former_v2
+  backbone_name: convnext_pico
+  pixel_decoder_type: bifpn_context
   decoder_layers: 6
-  num_queries: 150
-  hidden_dim: 256
-  memory_size: 32
+  num_queries: 200
+  hidden_dim: 192
+  dim_feedforward: 768
+  use_detail_stem: true
+  use_two_stage: true
+  use_halo: true
   parameter_ceiling: 23600000
-  parameter_sweet_spot: 19504000
-  expected_inference_params: 18744410
+  parameter_bonus_cap: 19504132
   efficiency_multiplier_target: 1.1000
 
 data:
@@ -25,19 +28,32 @@ data:
   external_image_ratio_max: 1.5
   source_domains: [Graph-F, Graph-W]
   total_official_source_boards: 152
+  split_strategy: physical_board_rare_class_stratified
+  split_val_classes_max: 23
   tile_size: 1024
   tile_overlap: 256
 
 training:
-  epochs: 60
+  epochs: 80
+  warmup_epochs: 4
+  freeze_stem_epochs: 3
   batch_size: 2
-  learning_rate: 0.0001
-  backbone_learning_rate: 0.00001
+  effective_batch_size: 8
+  learning_rate: 0.00015
+  backbone_learning_rate: 0.00003
   weight_decay: 0.05
-  grad_clip_norm: 1.0
+  ema_decay: 0.999
+  cls_loss: seesaw_fg
+  use_pointrend: true
+  num_points: 12544
   boundary_loss_weight: 1.0
+  repeat_thresh: 0.015
+  max_repeat: 3.0
   validation_threshold_selection: source_validation_only
-  calibrate_per_class_thresholds: true
+  shrinkage_per_class_thresholds: true
+  threshold_sweep_min: 0.05
+  threshold_sweep_max: 1.00
+  threshold_sweep_step: 0.05
 
 inference:
   tile_size: 1024
@@ -45,6 +61,7 @@ inference:
   blending_window: hann_2d
   suppress_table_background: true
   score_threshold: checkpoint_source_validation
-  mask_threshold: 0.5
-  mask_nms_iou: 0.55
+  mask_threshold: 0.50
+  mask_nms_iou: 0.50
+  mask_containment: 0.70
   pseudo_reference_training: false
