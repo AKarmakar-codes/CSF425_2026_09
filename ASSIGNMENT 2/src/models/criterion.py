@@ -242,7 +242,15 @@ class SetCriterion(nn.Module):
             px_loss = pos_loss + neg_loss
             if is_valid_full is not None:
                 H_l, W_l = tgt_l.shape[-2:]
-                val_l = (F.interpolate(is_valid_full, size=(H_l, W_l), mode="nearest") > 0.5).float()
+                sh = max(1, is_valid_full.shape[-2] // H_l)
+                sw = max(1, is_valid_full.shape[-1] // W_l)
+                if sh * H_l == is_valid_full.shape[-2] and sw * W_l == is_valid_full.shape[-1] and (sh > 1 or sw > 1):
+                    val_l = (F.max_pool2d(is_valid_full, kernel_size=(sh, sw), stride=(sh, sw)) > 0.5).float()
+                else:
+                    val_l = (F.interpolate(is_valid_full, size=(H_l, W_l), mode="nearest") > 0.5).float()
+                # Guarantee a 1px watershed ignore seam never suppresses a real GT object centroid peak
+                has_peak = (tgt_l.amax(dim=1, keepdim=True) >= 0.9999).float()
+                val_l = torch.maximum(val_l, has_peak)
                 px_loss = px_loss * val_l
             loss_sum = loss_sum + px_loss.sum()
 

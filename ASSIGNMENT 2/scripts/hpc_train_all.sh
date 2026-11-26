@@ -284,6 +284,32 @@ restore_run_artifacts_from_backup() {
         elif [[ "$fname" == *.json ]]; then
             "$PYTHON" -c 'import json, sys; json.loads(open(sys.argv[1]).read())' "$local_f" >/dev/null 2>&1 || need_restore=1
         fi
+        # The local filesystem can survive a preemption while the Home mirror has
+        # a newer epoch. Prefer the most advanced valid copy, not merely any local file.
+        if [ "$need_restore" = "0" ]; then
+            if [[ "$fname" == *.ckpt || "$fname" == *_history.json || "$fname" == *_stats.json ]]; then
+                if "$PYTHON" - "$local_f" "$bak_f" <<'PY'
+import json, sys, torch
+from pathlib import Path
+def progress(path):
+    p = Path(path)
+    if p.suffix == ".ckpt":
+        row = torch.load(p, map_location="cpu", weights_only=False)
+        return int(row.get("epoch", row.get("best_epoch", 0)))
+    row = json.loads(p.read_text())
+    if isinstance(row, list):
+        return max((int(x.get("epoch", 0)) for x in row if isinstance(x, dict)), default=0)
+    return int(row.get("best_epoch", 0))
+try:
+    raise SystemExit(0 if progress(sys.argv[2]) > progress(sys.argv[1]) else 1)
+except Exception:
+    raise SystemExit(1)
+PY
+                then
+                    need_restore=1
+                fi
+            fi
+        fi
         if [ "$need_restore" = "1" ]; then
             echo "[Recover] Restoring $fname from $bak_f -> $local_f"
             cp -f "$bak_f" "$local_f.tmp" && mv -f "$local_f.tmp" "$local_f"

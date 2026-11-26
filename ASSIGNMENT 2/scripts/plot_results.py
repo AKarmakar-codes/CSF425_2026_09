@@ -333,15 +333,16 @@ def render_per_class_threshold_grid(
     for j in range(n, len(axes_arr)):
         axes_arr[j].axis("off")
 
-    fig.suptitle("Per-Class Precision / Recall / F1 vs Threshold (Source Validation)", fontsize=14, fontweight="bold", y=1.01)
+    fig.suptitle("Per-Class Precision / Recall / F1 vs Threshold (Source Validation)", fontsize=14, fontweight="bold", y=0.995)
     fig.supxlabel("Confidence Threshold", fontsize=11)
     fig.supylabel("Score", fontsize=11)
     if legend_handles:
         fig.legend(
             legend_handles.values(), legend_handles.keys(),
-            loc="upper center", bbox_to_anchor=(0.5, 0.99), ncol=min(6, len(legend_handles)), fontsize=9, frameon=True
+            loc="upper center", bbox_to_anchor=(0.5, 0.945), ncol=min(6, len(legend_handles)), fontsize=9, frameon=True
         )
-    fig.tight_layout(rect=[0.02, 0.02, 1.0, 0.94])
+    top_rect = 0.84 if nrows == 1 else (0.89 if nrows == 2 else 0.93)
+    fig.tight_layout(rect=[0.03, 0.03, 1.0, top_rect])
     _save_mpl_fig(fig, out_dir, filename)
     return True
 
@@ -427,17 +428,35 @@ def main() -> None:
                         per_cls_grid.setdefault(cname, {})[f"{task_tag} {m_lbl}"] = cpts
 
     cls_s, cls_ticks = [], None
+    class_order: list[str] = []
+    class_tables: list[tuple[str, dict[str, dict[str, Any]]]] = []
     for cp in [resolve_path(x) for x in args.class_data]:
         if not cp.is_file():
             continue
         rows = json.loads(cp.read_text()).get("val_metrics", {}).get("per_class", [])
         if not rows:
             continue
-        cls_ticks = [(i, str(r.get("class_code", i))) for i, r in enumerate(rows)]
-        for k, lbl in (("precision", "Precision"), ("recall", "Recall"), ("f1", "F1")):
-            pts = [(i, float(r[k])) for i, r in enumerate(rows) if number(r.get(k)) is not None]
-            if pts:
-                cls_s.append({"label": f"{cp.stem}: {lbl}", "segments": [pts]})
+        by_name: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            cname = str(r.get("class_code", "")).strip()
+            if not cname:
+                continue
+            by_name[cname] = r
+            if cname not in class_order:
+                class_order.append(cname)
+        if by_name:
+            class_tables.append((cp.stem, by_name))
+    if class_order:
+        cls_ticks = [(i, cname) for i, cname in enumerate(class_order)]
+        for stem_lbl, by_name in class_tables:
+            for k, lbl in (("precision", "Precision"), ("recall", "Recall"), ("f1", "F1")):
+                pts = [
+                    (i, float(by_name[cname][k]))
+                    for i, cname in enumerate(class_order)
+                    if cname in by_name and number(by_name[cname].get(k)) is not None
+                ]
+                if pts:
+                    cls_s.append({"label": f"{stem_lbl}: {lbl}", "segments": [pts]})
 
     gen = {
         "loss_curves.png": render_chart(out_dir, "loss_curves.png", "Training Loss", "Epoch", "Loss", loss_s),
