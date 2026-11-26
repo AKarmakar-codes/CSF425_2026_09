@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -29,6 +30,12 @@ def main() -> None:
     if args.verify_only:
         sem_ckpt = torch.load(out_dir / "best_semantic.ckpt", map_location="cpu", weights_only=False)
         inst_ckpt = torch.load(out_dir / "best_instance.ckpt", map_location="cpu", weights_only=False)
+        for key in ("run_id", "run_name", "epoch", "model_config", "source_tiles_fingerprint", "code_revision"):
+            if sem_ckpt.get(key) != inst_ckpt.get(key):
+                raise RuntimeError(f"Standalone checkpoints disagree on {key!r}; rerun winner calibration.")
+        sem_sd, inst_sd = sem_ckpt["state_dict"], inst_ckpt["state_dict"]
+        if sem_sd.keys() != inst_sd.keys() or any(not torch.equal(sem_sd[k], inst_sd[k]) for k in sem_sd):
+            raise RuntimeError("Semantic and instance checkpoints contain different model weights.")
         for name, c, builder in (
             ("best_semantic.ckpt", sem_ckpt, build_sem),
             ("best_instance.ckpt", inst_ckpt, build_inst),
@@ -63,7 +70,10 @@ def main() -> None:
     }
 
     for fname in ("best_semantic.ckpt", "best_instance.ckpt"):
-        torch.save(payload, out_dir / fname)
+        target = out_dir / fname
+        tmp = target.with_name(target.name + ".tmp")
+        torch.save(payload, tmp)
+        os.replace(tmp, target)
 
     assert p_inf <= P_MAX_CEILING, f"Exceeded P_max: {p_inf} > {P_MAX_CEILING}"
     m_s = build_sem(cfg)

@@ -132,7 +132,7 @@ Implemented in [`src/models/transformer_decoder.py`](src/models/transformer_deco
 2. **Stage 2 — Pre-LN Masked Transformer Decoder (`M_0` + Layers `1..6` Coarse-to-Fine `[1/32 -> 1/16 -> 1/8] × 2`):**
    * Initial image-conditioned $M_0$ predicted BEFORE Layer 0 using `query_0 * mask_features`.
    * Exact Mask2Former Pre-LN order: **Masked Cross-Attn -> Query Self-Attn -> FFN**, with 2D sinusoidal PE on image keys, detached binary masks, float32 softmax precision, and mandatory empty-row unblocking (`safe_allow`) when small masks downsample below `0.5`.
-   * **Memory Bounded at `1024×1024` (`batch_size=2`):** High-token `p4` (`4,096`) and `p3` (`16,384`, `200.0 MiB` fp32 score matrix per branch) decoder layers execute under gradient checkpointing during training; GPU VRAM peak on `T4 15GB` will be confirmed in Stage E1 on Kaggle.
+   * **Memory Handling at `1024×1024` (`batch_size=2`):** The current implementation checkpoints only the high-token `p3` decoder layers (`16,384` tokens; about `200 MiB` fp32 score matrix per branch); `p4` layers (`4,096` tokens) are not checkpointed to reduce recomputation. Peak VRAM for the actual Sharanga GPU/MPS allocation remains to be measured with the preflight profile before committing to the full run.
    * **Scale-Calibrated Dual-Branch Cross-Attention (`use_halo=True`):** Tight un-dilated mask $M_{l-1}$ feeds segmentation updates; shared-K/V gated residual halo branch dilates ONLY on fine maps (`scale_halo_kernels = (3, 3, 1)` for `1/8`, `1/16`, `1/32`) to feed `class_head`.
 
 #### Module 4 — Exact Measured Parameter Budget (`scripts/smoke_check.py`, `Q = 200, C = 192`)
@@ -179,6 +179,7 @@ Implemented in [`src/models/transformer_decoder.py`](src/models/transformer_deco
 ## 5. Data Hygiene & Augmentation Plan (`prepared_tiles` vs. `Handoff Folder`)
 
 ### 5.1 Data Audit Summary
+**Q2 label-quality limitation:** Graph-F instance targets are provisional components derived from semantic masks, not original object polygons; touching objects can merge and disconnected parts can fragment. Graph-W masks are estimated SAM outputs, with flagged regions ignored. Q2 training and source-validation metrics therefore measure agreement with the prepared instance labels, not verified object-level ground truth. Report this provenance with any C2/F1/AP result.
 * Both `prepared_tiles` (`v1`) and `ASSIGNMENT 2/Handoff Folder/` use `0 = bg`, `1..25 = CLASSES`, `255 = ignore`.
 * **Built-in Hygiene in `src/semantic/prepare_source.py` (`prepared_tiles_v2`):**
   1. **Graph-W SAM QC:** Uses `Handoff Folder/graphw_sam_final` and explicitly applies `ignore_bbox_map.png` before tiling so **all** `flagged_for_review` and `ignore_box` pixels (including any overlapping edges/interior passives, `154,184` fg pixels across 37 boards) are masked to `semantic = IGNORE_ID (255)` and `instance_id = 0`.

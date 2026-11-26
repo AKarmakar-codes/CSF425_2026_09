@@ -33,6 +33,12 @@ from src.config import load_config
 from src.constants import CLASSES, IGNORE_ID, NUM_CLASSES, decode_source_mask
 
 
+def _write_json_atomic(path: Path, value: Any) -> None:
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_text(json.dumps(value, indent=2))
+    os.replace(tmp_path, path)
+
+
 def resolve_graphpcb_dir(requested: Optional[str] = None) -> Path:
     """Resolve the GraphPCB root (containing Graph-F/ and Graph-W/) across common paths."""
     def _is_valid(p: Path) -> bool:
@@ -512,6 +518,10 @@ def main() -> None:
     graphpcb_dir = resolve_graphpcb_dir(args.graphpcb)
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    # A manifest is the completion marker. Remove it before rebuilding so a stopped
+    # preparation can never leave an old manifest blessing a partial output tree.
+    manifest_path = out_dir / "manifest.json"
+    manifest_path.unlink(missing_ok=True)
     print(f"Using GraphPCB RGB root: {graphpcb_dir}")
 
     boards = discover_handoff_boards(handoff_dir, graphpcb_dir, apply_ignore=args.apply_ignore_map)
@@ -610,7 +620,7 @@ def main() -> None:
                 print(f"  [{split_name}] {idx}/{len(board_list)} boards processed ({len(records[split_name])} tiles)")
 
     for split_name in ("train", "val"):
-        (out_dir / f"{split_name}.json").write_text(json.dumps(records[split_name], indent=2))
+        _write_json_atomic(out_dir / f"{split_name}.json", records[split_name])
 
     train_present = sum(1 for c in CLASSES if cls_counts["train"][c] > 0)
     val_present = sum(1 for c in CLASSES if cls_counts["val"][c] > 0)
@@ -618,6 +628,10 @@ def main() -> None:
         "format": "csf425-a2-prepared-tiles-v2",
         "source": "Handoff Folder (Graph-F exact + Graph-W SAM QC) + GraphPCB",
         "source_domains": ["Graph-F", "Graph-W"],
+        "instance_annotation_provenance": {
+            "Graph-F": "provisional components derived from semantic masks with connected-components/watershed; not original object polygons",
+            "Graph-W": "estimated SAM instance masks; accepted objects retained and flagged/ignore regions masked",
+        },
         "seed": args.seed,
         "tile_size": args.tile,
         "overlap": args.overlap,
@@ -636,7 +650,7 @@ def main() -> None:
         "r_i": 1.0,
         "A_i": 1.0,
     }
-    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    _write_json_atomic(manifest_path, manifest)
     print(f"\nPrepared v2 tiles ready at: {out_dir}")
     print(
         f"Classes present -> train: {train_present}/25 | val: {val_present}/25 | "

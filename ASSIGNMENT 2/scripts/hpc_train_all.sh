@@ -10,22 +10,21 @@
 #SBATCH --time=47:00:00
 #SBATCH --output=hpc_%x_%j.log
 
-# hpc_train_all.sh — Single unattended HPC pipeline for Assignment II (Run 3 + Run 2 + Final Eval):
+# hpc_train_all.sh — Single unattended HPC pipeline for Assignment II (Runs 1–3 + Final Eval):
 #   0) Compute-node venv setup (uses pre-downloaded .cache/wheels cleanly offline if needed)
 #   1) Stage E0: Source tile prep (data/prepared_tiles_v2, skipped automatically if already built)
 #   2) Stage E1 budget audit: smoke_check.py (+ optional --with-overfit)
-#   3) Run 3 (run3_full): Full PCB-Mask2Former-v2 (Two-Stage + Halo + Seesaw + PointRend + Boundary)
-#      + stats-only source-val evaluation + immediate backup to Home
-#   4) Run 2 (run2_ablate_static_query): Static-Query Re-Engineered Ablation
-#      + stats-only source-val evaluation + immediate backup to Home
-#   5) Winner selection + full threshold sweep calibration (0.05..1.00) + export_step4_winner --verify-only
-#   6) Publication plots (loss, val curves, threshold sweeps, per-class F1, ablation tradeoff)
-#   7) Standalone Q1 semantic & Q2 instance DSLR inference + Grad-CAM + final deliverables tarball
+#   3) Run 1 (run1_vanilla): Static-query vanilla Mask2Former control
+#   4) Run 2 (run2_ablate_static_query): Static-query re-engineered bundle
+#   5) Run 3 (run3_full): Full PCB-Mask2Former-v2 (Two-Stage + Halo + Seesaw + PointRend + Boundary)
+#   6) Select by fixed-threshold source-validation utility, then calibrate/export the winner once
+#   7) Generate plots from all three training histories and final winner calibration
+#   8) Run standalone semantic/instance DSLR inference and package outputs
 #
 # Submit on Sharanga:
 #   sbatch scripts/hpc_train_all.sh
 # Or run locally / directly:
-#   bash scripts/hpc_train_all.sh --epochs 80 --batch-size 4
+#   bash scripts/hpc_train_all.sh --epochs 80 --batch-size 2
 
 set -euo pipefail
 
@@ -65,7 +64,7 @@ if [ -f /etc/profile.d/modules.sh ]; then
 fi
 
 EPOCHS="${EPOCHS:-80}"
-BATCH="${BATCH:-}"
+BATCH="${BATCH:-2}"
 EFFECTIVE_BATCH="${EFFECTIVE_BATCH:-8}"
 DEVICE="${DEVICE:-auto}"
 CROP_SIZE="${CROP_SIZE:-}"
@@ -89,6 +88,7 @@ AMP_ENABLED="${AMP_ENABLED:-1}"
 ALLOW_UNVERIFIED="${ALLOW_UNVERIFIED:-0}"
 MIN_GRADCAM="${MIN_GRADCAM:-}"
 
+RUN_DSLR_INFERENCE=1
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --epochs)                 EPOCHS="$2";          shift 2 ;;
@@ -115,8 +115,9 @@ while [[ $# -gt 0 ]]; do
         --no-amp)                 AMP_ENABLED=0;        shift ;;
         --allow-unverified-tiles) ALLOW_UNVERIFIED=1;   shift ;;
         --min-gradcam)            MIN_GRADCAM="$2";     shift 2 ;;
+        --skip-dslr-inference)    RUN_DSLR_INFERENCE=0; shift ;;
         -h|--help)
-            echo "Usage: [sbatch] scripts/hpc_train_all.sh [--epochs 80] [--batch-size 4] [--effective-batch 8] [--tiles-dir DIR] [--handoff DIR] [--graphpcb DIR] [--dslr-dir DIR] [--backup-dir DIR]"
+            echo "Usage: [sbatch] scripts/hpc_train_all.sh [--epochs 80] [--batch-size 2] [--effective-batch 8] [--tiles-dir DIR] [--handoff DIR] [--graphpcb DIR] [--dslr-dir DIR] [--backup-dir DIR] [--skip-dslr-inference]"
             exit 0
             ;;
         *)
@@ -126,9 +127,25 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [ "$RUN_DSLR_INFERENCE" = "1" ]; then
+    if [ ! -d "$DSLR_DIR" ]; then
+        echo "ERROR: DSLR input directory not found at $DSLR_DIR. Copy at least 3 target images or pass --skip-dslr-inference." >&2
+        exit 2
+    fi
+    DSLR_IMAGE_COUNT="$(find "$DSLR_DIR" -maxdepth 1 -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.bmp' -o -iname '*.tif' -o -iname '*.tiff' \) | wc -l)"
+    if [ "$DSLR_IMAGE_COUNT" -lt 3 ]; then
+        echo "ERROR: Found $DSLR_IMAGE_COUNT DSLR image(s) in $DSLR_DIR; Grad-CAM delivery requires 3 boards. Copy them or pass --skip-dslr-inference." >&2
+        exit 2
+    fi
+fi
+
 # Default Home backup when running on /scratch so 30-day scratch purge never risks outputs
 if [ -z "$BACKUP_DIR" ] && [[ "$REPO_ROOT" == /scratch/* ]] && [ -d "$HOME/CSF425_2026_09/ASSIGNMENT 2" ]; then
     BACKUP_DIR="$HOME/CSF425_2026_09/ASSIGNMENT 2"
+fi
+if [ -z "$BACKUP_DIR" ] && [[ "$REPO_ROOT" == /scratch/* ]]; then
+    echo "ERROR: This repo is on scratch, but no Home backup target exists. Set --backup-dir before training." >&2
+    exit 2
 fi
 
 # Bootstrap offline venv on compute node if cached wheels exist and venv is not populated yet
@@ -184,13 +201,9 @@ else
     GPU_VRAM_GIB="$("$PYTHON" -c 'import torch; print(int(torch.cuda.get_device_properties(0).total_memory / (1024**3)) if torch.cuda.is_available() and torch.cuda.device_count() > 0 else 0)')"
 fi
 
-# Auto-select batch_size=4 when GPU has >= 30 GiB VRAM (e.g. RTX PRO 6000 MPS ~48 GiB), else 2
-if [ -z "$BATCH" ]; then
-    if [ "$GPU_VRAM_GIB" -ge 30 ]; then
-        BATCH=4
-    else
-        BATCH=2
-    fi
+if [ "$DEVICE" = "auto" ] && [ "$NGPUS" -lt 1 ]; then
+    echo "ERROR: No CUDA device is visible in this job; refusing to run the training pipeline on CPU." >&2
+    exit 2
 fi
 
 TOTAL_CPUS="${SLURM_CPUS_PER_TASK:-$(nproc 2>/dev/null || echo 4)}"
@@ -238,22 +251,59 @@ backup_file() {
     fi
 }
 
+backup_progress_on_failure() {
+    local status=$?
+    if [ "$status" -ne 0 ] && [ -n "$BACKUP_DIR" ]; then
+        for item in "$OUT_DIR"/latest_*.ckpt "$OUT_DIR"/best_run*.ckpt "$OUT_DIR"/*_history.json "$OUT_DIR"/*_stats.json; do
+            [ -e "$item" ] && backup_file "$item" "checkpoints"
+        done
+        [ -f "$STATS_DIR/semantic_stats.json" ] && backup_file "$STATS_DIR/semantic_stats.json"
+        [ -f "$STATS_DIR/instance_stats.json" ] && backup_file "$STATS_DIR/instance_stats.json"
+        [ -f "$ARCHIVE_PATH" ] && cp -f "$ARCHIVE_PATH" "$BACKUP_DIR/"
+    fi
+    return "$status"
+}
+trap backup_progress_on_failure EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+# Fail before tile preparation if the required ImageNet initialization is unavailable.
+# This CPU-only check avoids spending the allocation on preprocessing before a known load failure.
+if [ "$PRETRAINED" = "1" ]; then
+    echo "=== Checking ConvNeXt-Pico ImageNet initialization (CPU preflight) ==="
+    "$PYTHON" - <<'EOF'
+from src.models.backbone import ConvNeXtPicoBackbone
+backbone = ConvNeXtPicoBackbone(pretrained=True, use_detail_stem=False)
+if not backbone.pretrained_loaded:
+    raise SystemExit("ImageNet ConvNeXt-Pico weights did not load; cache them with hpc_prepare_env.sh --cache-backbone or restore Hub access.")
+print(f"[OK] Pretrained ConvNeXt-Pico loaded: {backbone.pretrained_variant} ({backbone.pretrained_tensors_matched} tensors)")
+EOF
+fi
+
 # 1. Stage E0: Source Tile Preparation (idempotent unless --force-prep)
 if [ "$FORCE_PREP" = "1" ] || [ ! -f "$TILES_DIR/manifest.json" ] || [ ! -f "$TILES_DIR/train.json" ] || [ ! -f "$TILES_DIR/val.json" ]; then
     echo ""
-    echo "=== [Step 1/7] Building Stratified 1024x1024 Source Tiles ==="
+    echo "=== [Step 1/8] Building Stratified 1024x1024 Source Tiles ==="
     bash "$REPO_ROOT/scripts/run_step1_kaggle.sh" \
         --handoff "$HANDOFF_DIR" \
         --graphpcb "$GRAPHPCB_DIR" \
         --out "$TILES_DIR"
 else
     echo ""
-    echo "=== [Step 1/7] Reusing Existing Source Tiles at $TILES_DIR ==="
+    echo "=== [Step 1/8] Reusing Existing Source Tiles at $TILES_DIR ==="
 fi
+
+echo "=== Verifying prepared source tiles before any run starts ==="
+"$PYTHON" - "$TILES_DIR" "$ALLOW_UNVERIFIED" <<'EOF'
+import sys
+from src.config import load_config, validate_source_only_tiles
+validate_source_only_tiles(sys.argv[1], cfg=load_config(), allow_unverified=(sys.argv[2] == "1"))
+print("[OK] Source tile manifest, records, domains, groups, files, and required label coverage verified.")
+EOF
 
 # 2. Smoke Check & Optional Stage E1 Gate
 echo ""
-echo "=== [Step 2/7] Smoke Check & Budget Audit ==="
+echo "=== [Step 2/8] Smoke Check & Budget Audit ==="
 if [ "$NGPUS" -gt 0 ] && [ -z "$CROP_SIZE" ]; then
     "$PYTHON" "$REPO_ROOT/scripts/smoke_check.py" --img-size 256 --profile-1024
 else
@@ -278,16 +328,27 @@ fi
 run_is_complete() {
     local rname="$1"
     [ "$FORCE_RETRAIN" = "1" ] && return 1
-    "$PYTHON" - "$OUT_DIR" "$rname" "$EPOCHS" <<'EOF'
-import json, sys
+    "$PYTHON" - "$OUT_DIR" "$rname" "$EPOCHS" "$TILES_DIR" <<'EOF'
+import json, subprocess, sys, torch
 from pathlib import Path
-out_dir, name, target_ep = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+from src.config import source_tiles_fingerprint
+out_dir, name, target_ep, tiles_dir = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), Path(sys.argv[4])
 best = out_dir / f"best_{name}.ckpt"
 stats = out_dir / f"{name}_stats.json"
 hist = out_dir / f"{name}_history.json"
 if not (best.is_file() and stats.is_file() and hist.is_file()):
     sys.exit(1)
 try:
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    ckpt = torch.load(best, map_location="cpu", weights_only=False)
+    summary = json.loads(stats.read_text())
+    fingerprint = source_tiles_fingerprint(tiles_dir)
+    if ckpt.get("run_name") != name or ckpt.get("source_tiles_fingerprint") != fingerprint:
+        sys.exit(1)
+    if ckpt.get("code_revision") != revision or summary.get("code_revision") != revision:
+        sys.exit(1)
+    if summary.get("run_name") != name or summary.get("source_tiles_fingerprint") != fingerprint:
+        sys.exit(1)
     rows = json.loads(hist.read_text())
     max_ep = max((int(r.get("epoch", 0)) for r in rows if isinstance(r, dict)), default=0)
 except Exception:
@@ -298,6 +359,34 @@ EOF
 
 launch_train() {
     local run_id="$1"
+    local run_name
+    case "$run_id" in
+        1) run_name="run1_vanilla" ;;
+        2) run_name="run2_ablate_static_query" ;;
+        3) run_name="run3_full" ;;
+        *) echo "ERROR: Unsupported run id: $run_id" >&2; return 2 ;;
+    esac
+    local resume_args=()
+    local latest_ckpt="$OUT_DIR/latest_${run_name}.ckpt"
+    if [ "$FORCE_RETRAIN" != "1" ] && [ -f "$latest_ckpt" ]; then
+        if "$PYTHON" - "$latest_ckpt" "$run_name" "$run_id" "$TILES_DIR" <<'EOF'
+import subprocess, sys, torch
+from pathlib import Path
+from src.config import source_tiles_fingerprint
+path, expected_name, expected_run = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+ckpt = torch.load(path, map_location="cpu", weights_only=False)
+revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+if ckpt.get("run_name") != expected_name or int(ckpt.get("run_id", -1)) != expected_run:
+    raise SystemExit(1)
+if ckpt.get("code_revision") != revision or ckpt.get("source_tiles_fingerprint") != source_tiles_fingerprint(sys.argv[4]):
+    raise SystemExit(1)
+EOF
+        then
+            resume_args=(--resume "$latest_ckpt")
+        else
+            echo "Ignoring stale/incompatible $latest_ckpt; starting $run_name from scratch."
+        fi
+    fi
     if [ "$NGPUS" -gt 1 ]; then
         "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node="$NGPUS" -- "$REPO_ROOT/scripts/train_student.py" \
             --run "$run_id" \
@@ -308,7 +397,7 @@ launch_train() {
             --effective-batch-size "$EFFECTIVE_BATCH" \
             --workers "$WORKERS" \
             --device "$DEVICE" \
-            --resume auto \
+            "${resume_args[@]}" \
             "${EXTRA_TRAIN_FLAGS[@]}"
     else
         "$PYTHON" "$REPO_ROOT/scripts/train_student.py" \
@@ -320,68 +409,55 @@ launch_train() {
             --effective-batch-size "$EFFECTIVE_BATCH" \
             --workers "$WORKERS" \
             --device "$DEVICE" \
-            --resume auto \
+            "${resume_args[@]}" \
             "${EXTRA_TRAIN_FLAGS[@]}"
     fi
 }
 
-# 3. Run 3 (Full PCB-Mask2Former-v2 Winner Candidate)
-echo ""
-echo "=== [Step 3/7] Run 3: Full PCB-Mask2Former-v2 ($EPOCHS epochs) ==="
-if run_is_complete "run3_full"; then
-    echo "Run 3 already completed >= $EPOCHS epochs; skipping."
-else
-    launch_train 3
-    "$PYTHON" "$REPO_ROOT/scripts/calibrate_and_eval.py" \
-        --checkpoint "$OUT_DIR/best_run3_full.ckpt" \
-        --tiles-dir "$TILES_DIR" \
-        --device "$DEVICE" \
-        --batch-size "$BATCH" \
-        --stats-only \
-        --out-run-stats "$OUT_DIR/run3_full_stats.json" \
-        "${EXTRA_CAL_FLAGS[@]}"
-fi
-backup_file "$OUT_DIR/best_run3_full.ckpt" "checkpoints"
-backup_file "$OUT_DIR/run3_full_stats.json" "checkpoints"
-backup_file "$OUT_DIR/run3_full_history.json" "checkpoints"
+run_stage() {
+    local run_id="$1"
+    local run_name="$2"
+    echo ""
+    echo "=== Training $run_name (Run $run_id, $EPOCHS epochs) ==="
+    if run_is_complete "$run_name"; then
+        echo "$run_name already completed >= $EPOCHS epochs; skipping."
+    else
+        launch_train "$run_id"
+    fi
+    backup_file "$OUT_DIR/best_${run_name}.ckpt" "checkpoints"
+    backup_file "$OUT_DIR/${run_name}_stats.json" "checkpoints"
+    backup_file "$OUT_DIR/${run_name}_history.json" "checkpoints"
+}
 
-# 4. Run 2 (Static-Query Re-Engineered Ablation)
-echo ""
-echo "=== [Step 4/7] Run 2: Static-Query Re-Engineered Ablation ($EPOCHS epochs) ==="
-if run_is_complete "run2_ablate_static_query"; then
-    echo "Run 2 already completed >= $EPOCHS epochs; skipping."
-else
-    launch_train 2
-    "$PYTHON" "$REPO_ROOT/scripts/calibrate_and_eval.py" \
-        --checkpoint "$OUT_DIR/best_run2_ablate_static_query.ckpt" \
-        --tiles-dir "$TILES_DIR" \
-        --device "$DEVICE" \
-        --batch-size "$BATCH" \
-        --stats-only \
-        --out-run-stats "$OUT_DIR/run2_ablate_static_query_stats.json" \
-        "${EXTRA_CAL_FLAGS[@]}"
-fi
-backup_file "$OUT_DIR/best_run2_ablate_static_query.ckpt" "checkpoints"
-backup_file "$OUT_DIR/run2_ablate_static_query_stats.json" "checkpoints"
-backup_file "$OUT_DIR/run2_ablate_static_query_history.json" "checkpoints"
+# Assignment-II trained comparison: baseline, static-query upgrade bundle, full model.
+run_stage 1 "run1_vanilla"
+run_stage 2 "run2_ablate_static_query"
+run_stage 3 "run3_full"
 
-# 5. Winner Selection + Source-Val Threshold Calibration + Standalone Parity Verification
+# 6. Winner Selection + Source-Val Threshold Calibration + Standalone Parity Verification
 echo ""
-echo "=== [Step 5/7] Winner Selection, Threshold Calibration & Standalone Verify ==="
+echo "=== [Step 6/8] Winner Selection, Threshold Calibration & Standalone Verify ==="
+FINAL_STAGE_SECONDS_START=$SECONDS
 WINNER_CKPT="$("$PYTHON" - "$OUT_DIR" <<'EOF'
 import json, sys
 from pathlib import Path
 out_dir = Path(sys.argv[1])
 cands = [
+    (out_dir / "run1_vanilla_stats.json", out_dir / "best_run1_vanilla.ckpt"),
     (out_dir / "run2_ablate_static_query_stats.json", out_dir / "best_run2_ablate_static_query.ckpt"),
     (out_dir / "run3_full_stats.json", out_dir / "best_run3_full.ckpt"),
 ]
-best_u, best_c = -1.0, str(out_dir / "best_run3_full.ckpt")
+best_u, best_c = -1.0, None
 for sp, cp in cands:
     if sp.is_file() and cp.is_file():
-        u = float(json.loads(sp.read_text())["val_metrics"]["utility_joint"])
+        row = json.loads(sp.read_text())
+        if row.get("run_name") != cp.name.removeprefix("best_").removesuffix(".ckpt"):
+            continue
+        u = float(row["val_metrics"]["utility_joint"])
         if u > best_u:
             best_u, best_c = u, str(cp)
+if best_c is None:
+    raise SystemExit("No complete Run 1/2/3 summaries are available for winner selection.")
 print(best_c)
 EOF
 )"
@@ -399,11 +475,13 @@ echo "Selected Winner Checkpoint: $WINNER_CKPT"
 
 "$PYTHON" "$REPO_ROOT/scripts/export_step4_winner.py" --verify-only --out-dir "$OUT_DIR"
 
-# 6. Plot All Quantitative & Ablation Curves
+# 7. Plot All Quantitative & Ablation Curves
 echo ""
-echo "=== [Step 6/7] Generating Plots ==="
+echo "=== [Step 7/8] Generating Plots ==="
 "$PYTHON" "$REPO_ROOT/scripts/plot_results.py" \
     --runs \
+        "$OUT_DIR/run1_vanilla_history.json" \
+        "$OUT_DIR/run1_vanilla_stats.json" \
         "$OUT_DIR/run2_ablate_static_query_history.json" \
         "$OUT_DIR/run2_ablate_static_query_stats.json" \
         "$OUT_DIR/run3_full_history.json" \
@@ -412,9 +490,10 @@ echo "=== [Step 6/7] Generating Plots ==="
     --class-data "$STATS_DIR/semantic_stats.json" "$STATS_DIR/instance_stats.json" \
     --out "$RESULTS_DIR/plots"
 
-# 7. Standalone Q1 & Q2 Unlabeled DSLR Inference + Grad-CAM + Deliverables Bundle
+# 8. Standalone Q1 & Q2 Unlabeled DSLR Inference + Grad-CAM + Deliverables Bundle
 echo ""
-echo "=== [Step 7/7] Running Standalone DSLR Inference & Grad-CAM ==="
+echo "=== [Step 8/8] Running Standalone DSLR Inference & Grad-CAM ==="
+if [ "$RUN_DSLR_INFERENCE" = "1" ]; then
 EXTRA_INF_ARGS=()
 [ -n "$CROP_SIZE" ] && EXTRA_INF_ARGS+=(--tile-size "$CROP_SIZE" --stride "$(( CROP_SIZE * 3 / 4 ))")
 EXTRA_INST_ARGS=()
@@ -426,7 +505,11 @@ bash "$REPO_ROOT/run_semantic.sh" "$DSLR_DIR" "$RESULTS_DIR/semantic" \
 bash "$REPO_ROOT/run_instance.sh" "$DSLR_DIR" "$RESULTS_DIR/instance" \
     --checkpoint "$OUT_DIR/best_instance.ckpt" --gradcam --device "$DEVICE" "${EXTRA_INF_ARGS[@]}" "${EXTRA_INST_ARGS[@]}"
 
+else
+    echo "Skipping target DSLR inference by explicit request."
+fi
 echo ""
+echo "Calibration, export verification, plotting, and DSLR inference elapsed: $((SECONDS - FINAL_STAGE_SECONDS_START)) seconds."
 echo "=== Packaging Final Deliverables Archive ==="
 tar -czvf "$ARCHIVE_PATH" \
     "$OUT_DIR"/best_*.ckpt \

@@ -9,5 +9,7 @@ pyyaml>=6.0
 ultralytics>=8.0.0
 # Training-time backbone pretrained weights only (standalone inference does not require timm):
 timm>=0.9.12
-# Optional GraphPCB source-data download used by scripts/hpc_prepare_env.sh --download-graphpcb:
+# Needed only by hpc_prepare_env.sh --cache-backbone to store a local, offline-readable weight file:
+safetensors>=0.4
+# Optional for downloading GraphPCB manually into the KaggleHub cache searched by prepare_source.py:
 kagglehub>=0.3

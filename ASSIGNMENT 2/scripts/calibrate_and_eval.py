@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -23,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.config import load_config, validate_source_only_tiles
+from src.config import load_config, source_tiles_fingerprint, validate_source_only_tiles
 from src.constants import CLASSES, NUM_CLASSES, compute_efficiency_multiplier
 from src.evaluation.diagnostic_metrics import (
     SemanticAccumulator,
@@ -36,6 +37,20 @@ from src.evaluation.diagnostic_metrics import (
 from src.models.criterion import SetCriterion
 from src.models.mask2former import build_student_model
 from src.semantic.dataset import PCBTileDataset, collate_fn
+
+
+def _atomic_write_text(path: Path, contents: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_text(contents)
+    os.replace(tmp_path, path)
+
+
+def _atomic_torch_save(payload: Dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
 
 
 def _eval_sem_per_class_vector(
@@ -120,10 +135,20 @@ def main() -> None:
         tr_cfg = cfg.get("training", {})
         inf_cfg = cfg.get("inference", {})
     validate_source_only_tiles(args.tiles_dir, cfg=cfg, allow_unverified=args.allow_unverified_tiles)
+    tiles_fingerprint = (
+        source_tiles_fingerprint(args.tiles_dir)
+        if (Path(args.tiles_dir) / "manifest.json").is_file()
+        else None
+    )
 
     dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
     device = torch.device(dev_str)
     ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    if not args.allow_unverified_tiles and ckpt.get("source_tiles_fingerprint") != tiles_fingerprint:
+        raise RuntimeError(
+            "Checkpoint source-tile fingerprint does not match the supplied tiles. "
+            "Use the exact prepared_tiles_v2 records used for training."
+        )
     model = build_student_model(ckpt["model_config"], pretrained_backbone=False)
     model.load_state_dict(ckpt["state_dict"], strict=True)
     model.to(device).eval()
@@ -299,6 +324,12 @@ def main() -> None:
         run_summary = {
             "run_id": ckpt.get("run_id", 3),
             "run_name": ckpt.get("run_name", "run3_full"),
+            "source_tiles_fingerprint": tiles_fingerprint,
+            "code_revision": ckpt.get("code_revision"),
+            "instance_validation_provenance": (
+                "Graph-F provisional connected-component/watershed instances plus Graph-W accepted SAM estimated masks; "
+                "source validation scores measure agreement with these prepared labels, not human-verified instance polygons."
+            ),
             "model_config": model.get_config(),
             "params_inference": p_inf,
             "efficiency_E_i": round(e_i, 4),
@@ -321,8 +352,7 @@ def main() -> None:
             "instance_threshold": tau_inst,
             "history": ckpt.get("history", []),
         }
-        Path(args.out_run_stats).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out_run_stats).write_text(json.dumps(run_summary, indent=2))
+        _atomic_write_text(Path(args.out_run_stats), json.dumps(run_summary, indent=2))
 
     if args.stats_only:
         print(f"[Stats-Only] Semantic C1={sem_full['utility_C1']:.4f} @ {tau_sem} | Instance C2={inst_full['utility_C2']:.4f} @ {tau_inst}")
@@ -339,6 +369,9 @@ def main() -> None:
             "params_inference": p_inf,
             "efficiency_E_i": e_i,
             "state_dict": model.state_dict(),
+            "source_tiles_fingerprint": tiles_fingerprint,
+            "code_revision": ckpt.get("code_revision"),
+            "training_protocol": ckpt.get("training_protocol"),
             "val_metrics": sem_full if target_path == args.out_sem_ckpt else inst_full,
             "metadata": {
                 "threshold": tau_sem,
@@ -348,12 +381,15 @@ def main() -> None:
                 "seed": ckpt.get("metadata", {}).get("seed", 42),
             },
         }
-        torch.save(payload, target_path)
+        _atomic_torch_save(payload, Path(target_path))
 
     # Write real measured semantic_stats.json & instance_stats.json
     sem_per_class_rows = [{"class_code": k, **v} for k, v in sem_full["per_class"].items()]
     sem_stats = {
         "run_id": ckpt.get("run_name", "run3_full"),
+        "run_name": ckpt.get("run_name", "run3_full"),
+        "source_tiles_fingerprint": tiles_fingerprint,
+        "code_revision": ckpt.get("code_revision"),
         "task": "semantic",
         "seed": ckpt.get("metadata", {}).get("seed", 42),
         "train_loss": ckpt.get("history", [{}])[-1].get("train_loss_total") if ckpt.get("history") else None,
@@ -385,7 +421,7 @@ def main() -> None:
     }
     stats_dir = Path(args.stats_dir)
     stats_dir.mkdir(parents=True, exist_ok=True)
-    (stats_dir / "semantic_stats.json").write_text(json.dumps(sem_stats, indent=2))
+    _atomic_write_text(stats_dir / "semantic_stats.json", json.dumps(sem_stats, indent=2))
 
     inst_per_class_rows = [
         {"class_code": c, "ap50": inst_full["per_class_ap50"].get(c, 0.0), **inst_full["per_class_f1"].get(c, {})}
@@ -393,6 +429,13 @@ def main() -> None:
     ]
     inst_stats = {
         "run_id": ckpt.get("run_name", "run3_full"),
+        "run_name": ckpt.get("run_name", "run3_full"),
+        "source_tiles_fingerprint": tiles_fingerprint,
+        "code_revision": ckpt.get("code_revision"),
+        "instance_validation_provenance": (
+            "Graph-F provisional connected-component/watershed instances plus Graph-W accepted SAM estimated masks; "
+            "source validation scores measure agreement with these prepared labels, not human-verified instance polygons."
+        ),
         "task": "instance",
         "seed": ckpt.get("metadata", {}).get("seed", 42),
         "train_loss": ckpt.get("history", [{}])[-1].get("train_loss_total") if ckpt.get("history") else None,
@@ -420,7 +463,7 @@ def main() -> None:
         "teacher_version": None,
         "pseudo_metrics": None,
     }
-    (stats_dir / "instance_stats.json").write_text(json.dumps(inst_stats, indent=2))
+    _atomic_write_text(stats_dir / "instance_stats.json", json.dumps(inst_stats, indent=2))
 
     print(f"Calibrated Semantic @ tau={tau_sem} -> F1={sem_full['macro_f1']:.4f}, mIoU={sem_full['mIoU']:.4f}, C1={sem_full['utility_C1']:.4f}")
     print(f"Calibrated Instance @ tau={tau_inst} -> F1={inst_full['f1_iou50']:.4f}, AP50={inst_full['AP50']:.4f}, C2={inst_full['utility_C2']:.4f}")

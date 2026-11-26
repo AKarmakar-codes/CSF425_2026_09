@@ -20,6 +20,7 @@ import json
 import math
 import os
 import random
+import subprocess
 import sys
 import time
 from contextlib import nullcontext
@@ -41,7 +42,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.config import load_config, validate_source_only_tiles
+from src.config import load_config, source_tiles_fingerprint, validate_source_only_tiles
 from src.constants import CLASSES, NUM_CLASSES, compute_efficiency_multiplier
 from src.evaluation.diagnostic_metrics import (
     SemanticAccumulator,
@@ -125,6 +126,22 @@ class ModelEMA:
                 v.copy_(src)
 
 
+def atomic_torch_save(payload: Dict[str, Any], path: Path) -> None:
+    """Replace a checkpoint atomically so preemption cannot truncate the prior epoch."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def atomic_write_text(path: Path, contents: str) -> None:
+    """Write JSON/log metadata atomically for safe restart checks."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_text(contents)
+    os.replace(tmp_path, path)
+
+
 def set_seed(seed: int = 42) -> None:
     random.seed(seed)
     np.random.seed(seed)
@@ -202,6 +219,7 @@ def train_one_epoch(
     totals_t: Dict[str, torch.Tensor] = {}
     n_steps = 0
     total_loader = len(loader)
+    effective_total = min(total_loader, max_steps) if max_steps > 0 else total_loader
     optimizer.zero_grad(set_to_none=True)
     t0 = time.time()
     amp_dev = "cuda" if device.type == "cuda" else "cpu"
@@ -214,14 +232,16 @@ def train_one_epoch(
             for t in batch["targets"]
         ]
 
-        is_update = ((step + 1) % grad_accum_steps == 0) or ((step + 1) == total_loader)
+        is_update = ((step + 1) % grad_accum_steps == 0) or ((step + 1) == effective_total)
+        window_start = (step // grad_accum_steps) * grad_accum_steps
+        window_size = min(grad_accum_steps, effective_total - window_start)
         sync_ctx = model.no_sync() if (is_ddp and not is_update and hasattr(model, "no_sync")) else nullcontext()
 
         with sync_ctx:
             with torch.amp.autocast(amp_dev, enabled=use_amp):
                 outputs = model(images)
                 loss_dict = criterion(outputs, targets, semantic_gt=semantics)
-                loss_scaled = loss_dict["loss_total"] / grad_accum_steps
+                loss_scaled = loss_dict["loss_total"] / max(1, window_size)
 
             if scaler is not None and use_amp:
                 scaler.scale(loss_scaled).backward()
@@ -337,7 +357,7 @@ def validate(
                 preds_all.append(
                     extract_model_instance_preds(
                         logits[b], masks[b], (H, W),
-                        score_floor=0.05, mask_thresh=0.50, max_keep=150, compress_masks=True,
+                        score_floor=0.05, mask_thresh=0.50, max_keep=200, compress_masks=True,
                     )
                 )
 
@@ -625,6 +645,13 @@ def main() -> None:
     validate_source_only_tiles(args.tiles_dir, cfg=cfg, allow_unverified=args.allow_unverified_tiles)
 
     tiles_dir = Path(args.tiles_dir)
+    source_fingerprint = source_tiles_fingerprint(tiles_dir) if (tiles_dir / "manifest.json").is_file() else None
+    try:
+        code_revision = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except Exception:
+        code_revision = "unknown"
     out_dir = Path(args.out_dir)
     if is_main:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -635,7 +662,12 @@ def main() -> None:
     latest_ckpt = out_dir / f"latest_{run_name}.ckpt"
     hist_path = out_dir / f"{run_name}_history.json"
     if args.resume == "auto":
-        args.resume = str(latest_ckpt) if latest_ckpt.is_file() else (str(best_ckpt) if best_ckpt.is_file() else None)
+        # `best_*.ckpt` is a weights-only evaluation artifact. It has no optimizer,
+        # scheduler, or scaler state, so using it would silently restart training
+        # from an inconsistent point. Resume only from the epoch-boundary `latest`.
+        args.resume = str(latest_ckpt) if latest_ckpt.is_file() else None
+    elif args.resume and not Path(args.resume).is_file():
+        raise FileNotFoundError(f"Requested resume checkpoint does not exist: {args.resume}")
     will_resume = bool(args.resume and Path(args.resume).is_file())
 
     global_step_batch = args.batch_size * max(1, world_size)
@@ -749,8 +781,6 @@ def main() -> None:
 
     optimizer = build_optimizer(raw_model, lr=args.lr, backbone_lr=args.backbone_lr, weight_decay=args.weight_decay)
     scheduler = optim.lr_scheduler.LambdaLR(optimizer, make_lr_lambda(args.warmup_epochs, args.epochs))
-    ema = ModelEMA(raw_model, decay=args.ema_decay) if (args.ema_decay > 0 and is_main) else None
-
     p_inf = raw_model.count_parameters()["params_inference"]
     e_i = compute_efficiency_multiplier(p_inf)
     if is_main:
@@ -762,20 +792,82 @@ def main() -> None:
     best_utility = -1.0
     start_epoch = 1
     history: List[Dict[str, Any]] = []
+    resume_ck: Optional[Dict[str, Any]] = None
+    training_protocol = {
+        "run_id": int(args.run),
+        "run_name": run_name,
+        "seed": int(args.seed),
+        "world_size": int(world_size),
+        "batch_size": int(args.batch_size),
+        "effective_batch_size": int(args.effective_batch_size),
+        "crop_size": int(args.crop_size),
+        "cls_loss": str(args.cls_loss),
+        "use_pointrend": not args.no_pointrend,
+        "num_points": int(num_points),
+        "boundary_weight": float(args.boundary_weight),
+        "weight_enc": float(args.weight_enc),
+        "epochs": int(args.epochs),
+        "warmup_epochs": int(args.warmup_epochs),
+        "freeze_stem_epochs": int(args.freeze_stem_epochs),
+        "learning_rate": float(args.lr),
+        "backbone_learning_rate": float(args.backbone_lr),
+        "weight_decay": float(args.weight_decay),
+        "ema_decay": float(args.ema_decay),
+        "amp": bool(args.amp),
+        "grad_clip": float(args.grad_clip),
+        "val_threshold": float(args.val_thresh),
+        "instance_validation_frequency": int(args.inst_val_freq),
+        "repeat_sampler_enabled": not args.no_repeat_sampler,
+        "repeat_threshold": float(repeat_thresh),
+        "max_repeat_factor": float(max_repeat),
+        "code_revision": code_revision,
+    }
 
     if will_resume:
         ck = torch.load(args.resume, map_location="cpu", weights_only=False)
+        required_resume_fields = {
+            "raw_state_dict", "optimizer_state", "scheduler_state", "criterion_state",
+            "scaler_state", "epoch", "history", "training_protocol",
+        }
+        missing_resume_fields = sorted(required_resume_fields - ck.keys())
+        if args.ema_decay > 0 and ck.get("ema_state_dict") is None:
+            missing_resume_fields.append("ema_state_dict")
+        if missing_resume_fields:
+            raise RuntimeError(
+                f"Checkpoint {args.resume} is not a full epoch-boundary resume checkpoint; "
+                f"missing {missing_resume_fields}. Use the matching latest_*.ckpt or "
+                "--force-retrain to start over."
+            )
+        if ck.get("run_name") != run_name or int(ck.get("run_id", -1)) != int(args.run):
+            raise RuntimeError(
+                f"Resume checkpoint {args.resume} belongs to {ck.get('run_name')!r}/"
+                f"run {ck.get('run_id')!r}, expected {run_name!r}/run {args.run}."
+            )
+        if ck.get("model_config") != raw_model.get_config():
+            raise RuntimeError(
+                f"Resume checkpoint {args.resume} has a different model configuration; "
+                "use --force-retrain to start a fresh run."
+            )
+        if ck.get("source_tiles_fingerprint") != source_fingerprint:
+            raise RuntimeError(
+                f"Resume checkpoint {args.resume} was made from different or unverifiable source tiles; "
+                "use --force-retrain to start a fresh run."
+            )
+        if ck.get("training_protocol") != training_protocol:
+            raise RuntimeError(
+                f"Resume checkpoint {args.resume} used a different training protocol; "
+                "use --force-retrain to start a fresh run."
+            )
+        resume_ck = ck
         raw_model.load_state_dict(ck.get("raw_state_dict", ck["state_dict"]))
-        if ema is not None and "ema_state_dict" in ck and ck["ema_state_dict"] is not None:
-            ema.ema.load_state_dict(ck["ema_state_dict"])
-        elif ema is not None:
-            ema.ema.load_state_dict(ck["state_dict"])
         if "optimizer_state" in ck:
             optimizer.load_state_dict(ck["optimizer_state"])
         if "scheduler_state" in ck:
             scheduler.load_state_dict(ck["scheduler_state"])
         if "criterion_state" in ck:
             criterion.load_state_dict(ck["criterion_state"], strict=False)
+        if "scaler_state" in ck:
+            scaler.load_state_dict(ck["scaler_state"])
         start_epoch = int(ck.get("epoch", 0)) + 1
         best_utility = float(ck.get("best_utility", -1.0))
         history = [h for h in ck.get("history", []) if h.get("epoch", 0) < start_epoch]
@@ -791,6 +883,17 @@ def main() -> None:
         )
     else:
         train_model = raw_model
+
+    # Keep one identical EMA on every DDP rank so each validation shard evaluates
+    # the same weights and the all-reduced validation metrics are meaningful.
+    ema = ModelEMA(raw_model, decay=args.ema_decay) if args.ema_decay > 0 else None
+    if ema is not None and resume_ck is not None:
+        ema_state = resume_ck.get("ema_state_dict")
+        if ema_state is not None:
+            ema.ema.load_state_dict(ema_state)
+            ema.updates = int(resume_ck.get("ema_updates", 0))
+        else:
+            ema.ema.load_state_dict(resume_ck.get("state_dict", raw_model.state_dict()))
 
     set_seed(args.seed + rank)
 
@@ -817,7 +920,7 @@ def main() -> None:
             elif getattr(criterion.cls_loss, "mode", "") == "logit_adj" and not getattr(criterion.cls_loss, "fixed_priors", True):
                 dist.all_reduce(criterion.cls_loss.fg_counts, op=dist.ReduceOp.AVG)
 
-        eval_model = ema.ema if (ema is not None and is_main) else raw_model
+        eval_model = ema.ema if ema is not None else raw_model
         do_inst = (epoch % args.inst_val_freq == 0) or (epoch == args.epochs)
         val_metrics = validate(
             eval_model, val_loader, device,
@@ -838,7 +941,7 @@ def main() -> None:
                 **{f"val_{k}": v for k, v in val_metrics.items()},
             }
             history.append(log_row)
-            hist_path.write_text(json.dumps(history, indent=2))
+            atomic_write_text(hist_path, json.dumps(history, indent=2))
 
             meta_dict = {
                 "threshold": args.val_thresh,
@@ -850,6 +953,8 @@ def main() -> None:
                 "pretrained_loaded": getattr(raw_model.backbone, "pretrained_loaded", False),
                 "pretrained_variant": getattr(raw_model.backbone, "pretrained_variant", None),
                 "pretrained_tensors_matched": getattr(raw_model.backbone, "pretrained_tensors_matched", "0/0"),
+                "source_tiles_fingerprint": source_fingerprint,
+                "code_revision": code_revision,
             }
             best_payload = {
                 "epoch": epoch,
@@ -864,17 +969,22 @@ def main() -> None:
                 "best_utility": best_utility,
                 "history": history,
                 "metadata": meta_dict,
+                "source_tiles_fingerprint": source_fingerprint,
+                "code_revision": code_revision,
+                "training_protocol": training_protocol,
             }
             latest_payload = {
                 **best_payload,
                 "raw_state_dict": raw_model.state_dict(),
                 "ema_state_dict": ema.ema.state_dict() if ema is not None else None,
+                "ema_updates": ema.updates if ema is not None else 0,
                 "optimizer_state": optimizer.state_dict(),
                 "scheduler_state": scheduler.state_dict(),
+                "scaler_state": scaler.state_dict(),
             }
-            torch.save(latest_payload, latest_ckpt)
+            atomic_torch_save(latest_payload, latest_ckpt)
             if is_better:
-                torch.save(best_payload, best_ckpt)
+                atomic_torch_save(best_payload, best_ckpt)
 
             inst_str = (
                 f" | F1_inst={val_metrics['f1_iou50']:.4f} AP50={val_metrics['AP50']:.4f} Joint={val_metrics['utility_joint']:.4f}"
@@ -901,10 +1011,17 @@ def main() -> None:
             "best_epoch": best_data["epoch"],
             "best_utility": best_utility,
             "val_metrics": best_data["val_metrics"],
+            "source_tiles_fingerprint": source_fingerprint,
+            "code_revision": code_revision,
+            "training_protocol": training_protocol,
+            "instance_validation_provenance": (
+                "Graph-F provisional connected-component/watershed instances plus Graph-W accepted SAM estimated masks; "
+                "source validation scores measure agreement with these prepared labels, not human-verified instance polygons."
+            ),
             "checkpoint": str(best_ckpt),
             "history": str(hist_path),
         }
-        (out_dir / f"{run_name}_stats.json").write_text(json.dumps(stats_out, indent=2))
+        atomic_write_text(out_dir / f"{run_name}_stats.json", json.dumps(stats_out, indent=2))
         print(f"\nTraining Finished ({run_name}) -> Best Utility {best_utility:.4f} @ Ep {best_data['epoch']}")
 
     if is_ddp and dist.is_initialized():

@@ -182,7 +182,7 @@ def profile_training_step_1024(
     p3_score_mib = (2 * 8 * num_queries * (128 * 128) * 4) / (1024 ** 2)
     print(
         f"1024x1024 B=2 Step: PASS | time={dt:.2f}s | {mem_note} | "
-        f"p3_attn_score_per_branch={p3_score_mib:.1f} MiB (p3/p4 decoder layers gradient-checkpointed)"
+        f"p3_attn_score_per_branch={p3_score_mib:.1f} MiB (p3 decoder layers gradient-checkpointed; p4 not checkpointed)"
     )
 
 

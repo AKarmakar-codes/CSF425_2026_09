@@ -20,11 +20,13 @@ This repository defines our zero-shot cross-dataset PCB segmentation pipeline fo
    * **Foreground-Only Seesaw Loss (`seesaw_fg`):** Keeps `no-object` (class `0`) out of Seesaw class counts with fixed `weight_no_obj = 0.1` while balancing rare foreground classes `1..25`.
    * **Area-Preserving `1/4` Target Extraction + PointRend (`K = 12,544`) + Multi-Scale (`1/4` + `1/8`) Localized Laplacian Boundary Loss:** Recovers sub-block and `0.50x`-scaled tiny passives during `1024 -> 256` downsampling, deterministically injects tiny-object coordinates (`<= 64 px` at `1/4`) into PointRend sampling, and computes `1/4` + `1/8` Laplacian gradient alignment within local per-instance ROIs (`IGNORE_ID = 255` masked out).
 5. **Single-Source YAML Config & Zero-Shot Enforcement (`src/config.py` + `config.yml`):**
-   * Data prep, training, calibration, and `build_repeat_factor_sampler` read defaults dynamically from `config.yml`; `validate_source_only_tiles` rejects non-source domains, `r_i > 1.5`, or physical-board split overlap before training or calibration begins. High-token `p4`/`p3` decoder layers use gradient checkpointing during training to bound `1024×1024` activation memory.
+   * Data prep, training, calibration, and `build_repeat_factor_sampler` read defaults dynamically from `config.yml`; `validate_source_only_tiles` requires the v2 manifest, applied Graph-W ignore map, source-only domains, `r_i <= 1.5`, and matching disjoint board-group records before training or calibration begins. High-token `p3` decoder layers use gradient checkpointing; `p4` layers do not.
 
 ---
 
 ## 2. Parameter Budget & Controlled Ablation Matrix
+
+**Q2 validation-label limitation:** Graph-F provides exact semantic palette masks, while its instance targets are provisional connected-component/watershed splits; its handoff metadata notes that touching objects may merge and disconnected parts may fragment. Graph-W masks are estimated SAM outputs, with QC flags mapped to ignore. Q2 source-validation scores therefore measure agreement with these prepared labels and must not be presented as human-verified instance-ground-truth scores.
 
 | Run ID | Variant | Inference Params ($P_i$) | Ceiling (`23.6M`) | Efficiency ($E_i$) | Role |
 | :--- | :--- | :---: | :---: | :---: | :--- |
