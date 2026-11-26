@@ -10,12 +10,95 @@ Conforms strictly to `DL_CSF425_Assignment-II.pdf` Section 6:
 """
 from __future__ import annotations
 
+import zlib
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import torch
 from scipy.optimize import linear_sum_assignment
 
 from src.constants import CLASSES, IGNORE_ID, NUM_CLASSES
+
+
+def pack_crop_mask(mask: np.ndarray) -> bytes:
+    """Losslessly bit-pack & zlib-compress a cropped bool mask (~100x smaller RAM)."""
+    m_bool = np.ascontiguousarray(mask, dtype=bool)
+    return zlib.compress(np.packbits(m_bool.ravel()).tobytes(), level=1)
+
+
+def unpack_crop_mask(zbytes: bytes, h: int, w: int) -> np.ndarray:
+    """Decode compressed packed bits back into a (h, w) bool mask."""
+    raw = np.frombuffer(zlib.decompress(zbytes), dtype=np.uint8)
+    bits = np.unpackbits(raw, count=h * w)
+    return bits.reshape(h, w).astype(bool)
+
+
+def _get_crop_mask(inst: Dict[str, Any]) -> Optional[np.ndarray]:
+    cm = inst.get("crop_mask")
+    if cm is not None:
+        return cm
+    cz = inst.get("crop_mask_z")
+    if cz is not None:
+        x1, y1, x2, y2 = inst["bbox"]
+        return unpack_crop_mask(cz, y2 - y1, x2 - x1)
+    return None
+
+
+@torch.no_grad()
+def extract_model_instance_preds(
+    logits_b: torch.Tensor,
+    masks_b: torch.Tensor,
+    out_hw: Tuple[int, int],
+    score_floor: float = 0.05,
+    mask_thresh: float = 0.50,
+    max_keep: int = 150,
+    compress_masks: bool = True,
+) -> List[Dict[str, Any]]:
+    """Extract low-RAM instance predictions from one image by filtering queries before upsampling."""
+    H, W = out_hw
+    probs = torch.softmax(logits_b.float(), dim=-1)
+    fg_sc, fg_id = probs[:, 1:].max(dim=-1)
+    fg_id = fg_id + 1
+
+    keep_q = torch.nonzero(fg_sc >= score_floor, as_tuple=False).squeeze(1)
+    if keep_q.numel() == 0:
+        return []
+    if max_keep > 0 and keep_q.numel() > max_keep:
+        top_idx = torch.topk(fg_sc[keep_q], k=max_keep, sorted=False).indices
+        keep_q = keep_q[top_idx]
+
+    m_sel = masks_b[keep_q].float().unsqueeze(0)
+    m_up = torch.nn.functional.interpolate(m_sel, size=(H, W), mode="bilinear", align_corners=False)[0].sigmoid()
+    bin_up = m_up >= mask_thresh
+    areas = bin_up.flatten(1).sum(dim=1)
+    valid_idx = torch.nonzero(areas >= 4, as_tuple=False).squeeze(1)
+    if valid_idx.numel() == 0:
+        return []
+
+    preds: List[Dict[str, Any]] = []
+    sc_cpu = fg_sc[keep_q].detach().cpu().tolist()
+    cid_cpu = fg_id[keep_q].detach().cpu().tolist()
+    areas_cpu = areas.detach().cpu().tolist()
+
+    for idx_i in valid_idx.tolist():
+        bm_t = bin_up[idx_i]
+        rows = torch.nonzero(bm_t.any(dim=1), as_tuple=False).squeeze(1)
+        cols = torch.nonzero(bm_t.any(dim=0), as_tuple=False).squeeze(1)
+        y1, y2 = int(rows[0].item()), int(rows[-1].item()) + 1
+        x1, x2 = int(cols[0].item()), int(cols[-1].item()) + 1
+        crop_np = bm_t[y1:y2, x1:x2].detach().cpu().numpy().astype(bool)
+        rec: Dict[str, Any] = {
+            "category_id": int(cid_cpu[idx_i]),
+            "score": float(sc_cpu[idx_i]),
+            "bbox": [x1, y1, x2, y2],
+            "area": int(areas_cpu[idx_i]),
+        }
+        if compress_masks:
+            rec["crop_mask_z"] = pack_crop_mask(crop_np)
+        else:
+            rec["crop_mask"] = crop_np
+        preds.append(rec)
+    return preds
 
 
 class SemanticAccumulator:
@@ -109,8 +192,8 @@ def _bbox_cropped_iou(inst_a: Dict[str, Any], inst_b: Dict[str, Any]) -> float:
     if ix2 <= ix1 or iy2 <= iy1:
         return 0.0
 
-    ca = inst_a.get("crop_mask")
-    cb = inst_b.get("crop_mask")
+    ca = _get_crop_mask(inst_a)
+    cb = _get_crop_mask(inst_b)
     if ca is not None and cb is not None:
         sa = ca[iy1 - ay1 : iy2 - ay1, ix1 - ax1 : ix2 - ax1]
         sb = cb[iy1 - by1 : iy2 - by1, ix1 - bx1 : ix2 - bx1]
@@ -148,6 +231,7 @@ def extract_fullres_gt_instances(
     inst_map: np.ndarray,
     objects: List[Dict[str, Any]],
     min_area: int = 4,
+    compress_masks: bool = True,
 ) -> List[Dict[str, Any]]:
     """Extract canonical full-resolution GT instance crops from uint16 instance map & tile metadata."""
     gts: List[Dict[str, Any]] = []
@@ -161,12 +245,16 @@ def extract_fullres_gt_instances(
         crop_m = inst_map[y1:y2, x1:x2] == uid
         area = int(crop_m.sum())
         if area >= min_area:
-            gts.append({
+            rec: Dict[str, Any] = {
                 "category_id": cid,
                 "bbox": [x1, y1, x2, y2],
-                "crop_mask": crop_m,
                 "area": area,
-            })
+            }
+            if compress_masks:
+                rec["crop_mask_z"] = pack_crop_mask(crop_m)
+            else:
+                rec["crop_mask"] = crop_m
+            gts.append(rec)
     return gts
 
 
@@ -218,10 +306,31 @@ def compute_dataset_instance_metrics(
                 all_preds_flat[c].append((float(po.get("score", 0.0)), img_i, local_pi))
 
             if ps and gs:
+                ps_dec = [_get_crop_mask(po) for po in ps]
+                gs_dec = [_get_crop_mask(go) for go in gs]
                 mat = np.zeros((len(ps), len(gs)), dtype=np.float32)
                 for pi, po in enumerate(ps):
+                    ax1, ay1, ax2, ay2 = po["bbox"]
+                    ca = ps_dec[pi]
+                    aa = int(po.get("area", (ax2 - ax1) * (ay2 - ay1)))
                     for gi, go in enumerate(gs):
-                        mat[pi, gi] = _bbox_cropped_iou(po, go)
+                        bx1, by1, bx2, by2 = go["bbox"]
+                        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+                        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+                        if ix2 <= ix1 or iy2 <= iy1:
+                            continue
+                        cb = gs_dec[gi]
+                        if ca is not None and cb is not None:
+                            inter = int(np.logical_and(
+                                ca[iy1 - ay1 : iy2 - ay1, ix1 - ax1 : ix2 - ax1],
+                                cb[iy1 - by1 : iy2 - by1, ix1 - bx1 : ix2 - bx1],
+                            ).sum())
+                        else:
+                            inter = int((ix2 - ix1) * (iy2 - iy1))
+                        if inter > 0:
+                            ab = int(go.get("area", (bx2 - bx1) * (by2 - by1)))
+                            union = aa + ab - inter
+                            mat[pi, gi] = float(inter / union) if union > 0 else 0.0
                 per_img_cls_ious[(img_i, c)] = mat
 
     # 2. Maximum-IoU 1-to-1 Hungarian Matching at score_thresh and IoU >= 0.50 -> F1_inst

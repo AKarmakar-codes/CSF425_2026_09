@@ -90,13 +90,15 @@ class DSLRDomainAugmenter:
             h, w = img.shape[:2]
             ang = random.uniform(0.0, 2.0 * math.pi)
             gam = random.uniform(-0.28, 0.28)
+            gh, gw = max(32, h // 8), max(32, w // 8)
             xx, yy = np.meshgrid(
-                np.linspace(-1.0, 1.0, w, dtype=np.float32),
-                np.linspace(-1.0, 1.0, h, dtype=np.float32),
+                np.linspace(-1.0, 1.0, gw, dtype=np.float32),
+                np.linspace(-1.0, 1.0, gh, dtype=np.float32),
             )
             grad = np.cos(ang) * xx + np.sin(ang) * yy
             grad = (grad - grad.min()) / (grad.max() - grad.min() + 1e-6)
-            factor = np.clip(1.0 + gam * (grad - 0.5), 0.55, 1.45)[:, :, None]
+            factor_lr = np.clip(1.0 + gam * (grad - 0.5), 0.55, 1.45)
+            factor = cv2.resize(factor_lr, (w, h), interpolation=cv2.INTER_LINEAR)[:, :, None]
             img = np.clip(img.astype(np.float32) * factor, 0, 255).astype(np.uint8)
 
         if random.random() < self.jitter_prob:

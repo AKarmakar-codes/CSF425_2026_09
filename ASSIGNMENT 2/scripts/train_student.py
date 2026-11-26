@@ -22,6 +22,7 @@ import os
 import random
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -30,9 +31,11 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import numpy as np
 from PIL import Image
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, DistributedSampler, Sampler, Subset
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -44,10 +47,59 @@ from src.evaluation.diagnostic_metrics import (
     SemanticAccumulator,
     compute_dataset_instance_metrics,
     extract_fullres_gt_instances,
+    extract_model_instance_preds,
+    pack_crop_mask,
 )
 from src.models.criterion import SetCriterion
 from src.models.mask2former import CompactMask2Former
 from src.semantic.dataset import PCBTileDataset, build_repeat_factor_sampler, collate_fn
+
+
+class DistributedRepeatSampler(Sampler[int]):
+    """Deterministic DDP shard over Repeat-Factor Weighted sampling."""
+
+    def __init__(
+        self,
+        weights: torch.Tensor,
+        num_samples: int,
+        num_replicas: int,
+        rank: int,
+        seed: int = 42,
+    ) -> None:
+        self.weights = weights.detach().to(dtype=torch.double, device="cpu").clamp(min=0.0)
+        self.num_replicas = max(1, int(num_replicas))
+        self.rank = int(rank)
+        self.seed = int(seed)
+        self.epoch = 0
+        self.num_samples_per_rank = int(math.ceil(num_samples / self.num_replicas))
+        self.total_size = self.num_samples_per_rank * self.num_replicas
+
+    def __iter__(self):
+        g = torch.Generator()
+        g.manual_seed(self.seed + self.epoch)
+        indices = torch.multinomial(
+            self.weights, self.total_size, replacement=True, generator=g
+        ).tolist()
+        return iter(indices[self.rank : self.total_size : self.num_replicas])
+
+    def __len__(self) -> int:
+        return self.num_samples_per_rank
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+
+def _clear_frozen_stem_grads(raw_model: nn.Module) -> None:
+    """Zero gradients on frozen early backbone stages without mutating DDP requires_grad."""
+    bb = getattr(raw_model, "backbone", None)
+    if bb is None:
+        return
+    if hasattr(bb, "stem"):
+        for p in bb.stem.parameters():
+            p.grad = None
+    if hasattr(bb, "stages") and len(bb.stages) > 0:
+        for p in bb.stages[0].parameters():
+            p.grad = None
 
 
 class ModelEMA:
@@ -127,7 +179,7 @@ def make_lr_lambda(warmup_epochs: int, total_epochs: int, min_lr_ratio: float = 
 
 
 def train_one_epoch(
-    model: CompactMask2Former,
+    model: nn.Module,
     criterion: SetCriterion,
     loader: DataLoader,
     optimizer: optim.Optimizer,
@@ -140,8 +192,13 @@ def train_one_epoch(
     ema: Optional[ModelEMA] = None,
     print_freq: int = 50,
     max_steps: int = 0,
+    is_ddp: bool = False,
+    is_main: bool = True,
+    raw_model: Optional[CompactMask2Former] = None,
+    freeze_stem: bool = False,
 ) -> Dict[str, float]:
     model.train()
+    raw_m = raw_model if raw_model is not None else model
     totals: Dict[str, float] = {}
     n_steps = 0
     total_loader = len(loader)
@@ -153,41 +210,46 @@ def train_one_epoch(
         images = batch["images"].to(device, non_blocking=True)
         semantics = batch["semantics"].to(device, non_blocking=True)
         targets = [
-            {"labels": t["labels"].to(device), "masks": t["masks"].to(device)}
+            {"labels": t["labels"].to(device, non_blocking=True), "masks": t["masks"].to(device, non_blocking=True)}
             for t in batch["targets"]
         ]
 
-        with torch.amp.autocast(amp_dev, enabled=use_amp):
-            outputs = model(images)
-            loss_dict = criterion(outputs, targets, semantic_gt=semantics)
-            loss_scaled = loss_dict["loss_total"] / grad_accum_steps
-
-        if scaler is not None and use_amp:
-            scaler.scale(loss_scaled).backward()
-        else:
-            loss_scaled.backward()
-
         is_update = ((step + 1) % grad_accum_steps == 0) or ((step + 1) == total_loader)
+        sync_ctx = model.no_sync() if (is_ddp and not is_update and hasattr(model, "no_sync")) else nullcontext()
+
+        with sync_ctx:
+            with torch.amp.autocast(amp_dev, enabled=use_amp):
+                outputs = model(images)
+                loss_dict = criterion(outputs, targets, semantic_gt=semantics)
+                loss_scaled = loss_dict["loss_total"] / grad_accum_steps
+
+            if scaler is not None and use_amp:
+                scaler.scale(loss_scaled).backward()
+            else:
+                loss_scaled.backward()
+
         if is_update:
+            if is_ddp and freeze_stem:
+                _clear_frozen_stem_grads(raw_m)
             if scaler is not None and use_amp:
                 if grad_clip > 0:
                     scaler.unscale_(optimizer)
-                    nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                    nn.utils.clip_grad_norm_(raw_m.parameters(), grad_clip)
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 if grad_clip > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                    nn.utils.clip_grad_norm_(raw_m.parameters(), grad_clip)
                 optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             if ema is not None:
-                ema.update(model)
+                ema.update(raw_m)
 
         for k, v in loss_dict.items():
             totals[k] = totals.get(k, 0.0) + float(v.item())
         n_steps += 1
 
-        if (step + 1) % print_freq == 0 or (step + 1) == total_loader:
+        if is_main and ((step + 1) % print_freq == 0 or (step + 1) == total_loader):
             dt = time.time() - t0
             print(
                 f"  [Ep {epoch:3d} | {step+1:4d}/{total_loader}] "
@@ -202,10 +264,16 @@ def train_one_epoch(
         if max_steps > 0 and n_steps >= max_steps:
             break
 
+    if is_ddp and dist.is_initialized() and totals:
+        keys = sorted(totals.keys())
+        vec = torch.tensor([totals[k] for k in keys] + [float(n_steps)], dtype=torch.float64, device=device)
+        dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+        denom = max(1.0, float(vec[-1].item()))
+        return {k: float(vec[i].item()) / denom for i, k in enumerate(keys)}
     return {k: v / max(1, n_steps) for k, v in totals.items()}
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def validate(
     model: CompactMask2Former,
     loader: DataLoader,
@@ -213,6 +281,9 @@ def validate(
     score_thresh: float = 0.25,
     eval_instances: bool = True,
     criterion: Optional[SetCriterion] = None,
+    use_amp: bool = False,
+    is_ddp: bool = False,
+    rank: int = 0,
 ) -> Dict[str, Any]:
     model.eval()
     crit_was_train = False
@@ -224,63 +295,49 @@ def validate(
     preds_all: List[List[Dict[str, Any]]] = []
     gts_all: List[List[Dict[str, Any]]] = []
     val_losses: List[float] = []
-    ds = loader.dataset if hasattr(loader.dataset, "records") else None
+    raw_ds = loader.dataset
+    while isinstance(raw_ds, Subset):
+        raw_ds = raw_ds.dataset
+    ds = raw_ds if hasattr(raw_ds, "records") else None
+    amp_dev = "cuda" if device.type == "cuda" else "cpu"
 
     for batch in loader:
         images = batch["images"].to(device, non_blocking=True)
         semantics = batch["semantics"].to(device, non_blocking=True)
         H, W = semantics.shape[-2:]
 
-        outputs = model(images)
-        if criterion is not None:
-            targets_dev = [
-                {"labels": t["labels"].to(device), "masks": t["masks"].to(device)}
-                for t in batch["targets"]
-            ]
-            loss_dict = criterion(outputs, targets_dev, semantic_gt=semantics)
-            val_losses.append(float(loss_dict["loss_total"].item()))
+        with torch.amp.autocast(amp_dev, enabled=use_amp):
+            outputs = model(images)
+            if criterion is not None:
+                targets_dev = [
+                    {"labels": t["labels"].to(device, non_blocking=True), "masks": t["masks"].to(device, non_blocking=True)}
+                    for t in batch["targets"]
+                ]
+                loss_dict = criterion(outputs, targets_dev, semantic_gt=semantics)
+                val_losses.append(float(loss_dict["loss_total"].item()))
 
-        final = outputs[-1]
-        sem_probs = model.semantic_probs_from_outputs(final["pred_logits"], final["pred_masks"], (H, W))
-        max_p, max_c = sem_probs.max(dim=1)
-        pred_sem = max_c + 1
-        pred_sem[max_p < score_thresh] = 0
+            final = outputs[-1]
+            sem_probs = model.semantic_probs_from_outputs(final["pred_logits"], final["pred_masks"], (H, W))
+            max_p, max_c = sem_probs.max(dim=1)
+            pred_sem = max_c + 1
+            pred_sem[max_p < score_thresh] = 0
 
         gt_np = semantics.cpu().numpy()
-        pr_np = pred_sem.cpu().numpy()
+        pr_np = pred_sem.to(torch.uint8).cpu().numpy()
         for b in range(images.shape[0]):
             sem_acc.update(pr_np[b], gt_np[b])
 
         if eval_instances:
             logits = final["pred_logits"].float()
             masks = final["pred_masks"].float()
-            probs = torch.softmax(logits, dim=-1)
-            fg_sc, fg_id = probs[:, :, 1:].max(dim=-1)
-            fg_id = fg_id + 1
-            masks_up = torch.nn.functional.interpolate(masks, size=(H, W), mode="bilinear", align_corners=False).sigmoid()
-
             rec_indices = batch.get("record_indices", [])
             for b in range(images.shape[0]):
-                b_preds: List[Dict[str, Any]] = []
-                # Keep floor 0.05 so COCO AP50 ranked curve sees full recall spectrum
-                for q in range(logits.shape[1]):
-                    sc = float(fg_sc[b, q].item())
-                    if sc < 0.05:
-                        continue
-                    bm = (masks_up[b, q] >= 0.50).cpu().numpy().astype(bool)
-                    area = int(bm.sum())
-                    if area < 4:
-                        continue
-                    ys, xs = np.where(bm)
-                    x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max() + 1), int(ys.max() + 1)
-                    b_preds.append({
-                        "category_id": int(fg_id[b, q].item()),
-                        "score": sc,
-                        "bbox": [x1, y1, x2, y2],
-                        "crop_mask": bm[y1:y2, x1:x2],
-                        "area": area,
-                    })
-                preds_all.append(b_preds)
+                preds_all.append(
+                    extract_model_instance_preds(
+                        logits[b], masks[b], (H, W),
+                        score_floor=0.05, mask_thresh=0.50, max_keep=150, compress_masks=True,
+                    )
+                )
 
                 # Prefer exact full-res GT instances when dataset provides instance maps
                 b_gts: List[Dict[str, Any]] = []
@@ -293,7 +350,9 @@ def validate(
                         if inst_path.is_file():
                             gt_inst = np.array(Image.open(inst_path), dtype=np.uint16)
                             if gt_inst.shape == (H, W):
-                                b_gts = extract_fullres_gt_instances(gt_inst, rec["objects"])
+                                b_gts = extract_fullres_gt_instances(
+                                    gt_inst, rec["objects"], compress_masks=True
+                                )
                                 used_fullres = True
 
                 if not used_fullres:
@@ -313,13 +372,24 @@ def validate(
                         b_gts.append({
                             "category_id": int(tgt_labels[gi]),
                             "bbox": [x1, y1, x2, y2],
-                            "crop_mask": gm[y1:y2, x1:x2],
+                            "crop_mask_z": pack_crop_mask(gm[y1:y2, x1:x2]),
                             "area": area,
                         })
                 gts_all.append(b_gts)
 
     if criterion is not None:
         criterion.train(crit_was_train)
+
+    if is_ddp and dist.is_initialized():
+        conf_t = torch.from_numpy(sem_acc.conf).to(device)
+        dist.all_reduce(conf_t, op=dist.ReduceOp.SUM)
+        sem_acc.conf = conf_t.cpu().numpy()
+
+        lt = torch.tensor([float(sum(val_losses)), float(len(val_losses))], dtype=torch.float64, device=device)
+        dist.all_reduce(lt, op=dist.ReduceOp.SUM)
+        mean_val_loss = float(lt[0].item() / lt[1].item()) if lt[1].item() > 0 else None
+    else:
+        mean_val_loss = float(np.mean(val_losses)) if val_losses else None
 
     sem_res = sem_acc.compute()
     out: Dict[str, Any] = {
@@ -332,18 +402,34 @@ def validate(
         "hallucinated_absent_pixels": sem_res["hallucinated_absent_pixels"],
         "supported_classes": sem_res["supported_classes"],
     }
-    if val_losses:
-        out["loss_total"] = round(float(np.mean(val_losses)), 5)
-    if eval_instances and gts_all:
-        inst_res = compute_dataset_instance_metrics(preds_all, gts_all, score_thresh=score_thresh)
-        out.update({
-            "f1_iou50": inst_res["f1_iou50"],
-            "AP50": inst_res["AP50"],
-            "mAP50_95": inst_res["mAP50_95"],
-            "utility_C2": inst_res["utility_C2"],
-            # Penalize absent-class hallucinations during model selection via utility_C1_all_seen
-            "utility_joint": round(0.5 * (out["utility_C1_all_seen"] + inst_res["utility_C2"]), 4),
-        })
+    if mean_val_loss is not None:
+        out["loss_total"] = round(mean_val_loss, 5)
+    if eval_instances:
+        if is_ddp and dist.is_initialized():
+            world_size = dist.get_world_size()
+            gathered_preds: List[Optional[List[List[Dict[str, Any]]]]] = [None] * world_size
+            gathered_gts: List[Optional[List[List[Dict[str, Any]]]]] = [None] * world_size
+            dist.all_gather_object(gathered_preds, preds_all)
+            dist.all_gather_object(gathered_gts, gts_all)
+            preds_all = [item for part in gathered_preds if part for item in part]
+            gts_all = [item for part in gathered_gts if part for item in part]
+
+        if gts_all:
+            inst_container: List[Optional[Dict[str, Any]]] = [None]
+            if (not is_ddp) or (rank == 0):
+                inst_container[0] = compute_dataset_instance_metrics(preds_all, gts_all, score_thresh=score_thresh)
+            if is_ddp and dist.is_initialized():
+                dist.broadcast_object_list(inst_container, src=0)
+            inst_res = inst_container[0]
+            if inst_res is not None:
+                out.update({
+                    "f1_iou50": inst_res["f1_iou50"],
+                    "AP50": inst_res["AP50"],
+                    "mAP50_95": inst_res["mAP50_95"],
+                    "utility_C2": inst_res["utility_C2"],
+                    # Penalize absent-class hallucinations during model selection via utility_C1_all_seen
+                    "utility_joint": round(0.5 * (out["utility_C1_all_seen"] + inst_res["utility_C2"]), 4),
+                })
     return out
 
 
@@ -500,22 +586,58 @@ def main() -> None:
         args.boundary_weight = cfg_bnd if args.boundary_weight is None else args.boundary_weight
         run_name = args.run_name or "run3_full"
 
-    set_seed(args.seed)
-    dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
-    device = torch.device(dev_str)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_ddp = world_size > 1
+    is_main = rank == 0
 
     if args.sanity_overfit:
+        set_seed(args.seed)
+        dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+        device = torch.device(dev_str)
         run_sanity_overfit(args, device, cfg)
         return
 
+    if is_ddp:
+        if args.device == "cpu" or (args.device == "auto" and not torch.cuda.is_available()):
+            backend = "gloo"
+            device = torch.device("cpu")
+        else:
+            backend = "nccl"
+            torch.cuda.set_device(local_rank)
+            device = torch.device("cuda", local_rank)
+        dist.init_process_group(backend=backend)
+    else:
+        dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+        device = torch.device(dev_str)
+
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+
+    set_seed(args.seed)
     validate_source_only_tiles(args.tiles_dir, cfg=cfg, allow_unverified=args.allow_unverified_tiles)
 
     tiles_dir = Path(args.tiles_dir)
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    grad_accum = max(1, args.effective_batch_size // args.batch_size)
+    if is_main:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    if is_ddp:
+        dist.barrier()
+
+    best_ckpt = out_dir / f"best_{run_name}.ckpt"
+    latest_ckpt = out_dir / f"latest_{run_name}.ckpt"
+    hist_path = out_dir / f"{run_name}_history.json"
+    if args.resume == "auto":
+        args.resume = str(latest_ckpt) if latest_ckpt.is_file() else (str(best_ckpt) if best_ckpt.is_file() else None)
+    will_resume = bool(args.resume and Path(args.resume).is_file())
+
+    global_step_batch = args.batch_size * max(1, world_size)
+    grad_accum = max(1, args.effective_batch_size // global_step_batch)
     use_amp = args.amp and device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    pin_mem = device.type == "cuda"
+    pers_w = args.workers > 0
 
     train_ds = PCBTileDataset(
         tiles_dir, split="train", max_instances=args.num_queries,
@@ -527,39 +649,90 @@ def main() -> None:
     )
 
     if args.no_repeat_sampler:
-        train_loader = DataLoader(
-            train_ds, batch_size=args.batch_size, shuffle=True,
-            num_workers=args.workers, collate_fn=collate_fn, pin_memory=True,
-        )
+        if is_ddp:
+            train_sampler: Optional[Sampler[int]] = DistributedSampler(
+                train_ds, num_replicas=world_size, rank=rank, shuffle=True, seed=args.seed,
+            )
+            train_loader = DataLoader(
+                train_ds, batch_size=args.batch_size, sampler=train_sampler,
+                num_workers=args.workers, collate_fn=collate_fn, pin_memory=pin_mem,
+                persistent_workers=pers_w,
+            )
+        else:
+            train_sampler = None
+            train_loader = DataLoader(
+                train_ds, batch_size=args.batch_size, shuffle=True,
+                num_workers=args.workers, collate_fn=collate_fn, pin_memory=pin_mem,
+                persistent_workers=pers_w,
+            )
     else:
-        sampler = build_repeat_factor_sampler(
+        base_sampler = build_repeat_factor_sampler(
             train_ds.records, repeat_thresh=repeat_thresh, max_repeat=max_repeat
         )
-        train_loader = DataLoader(
-            train_ds, batch_size=args.batch_size, sampler=sampler,
-            num_workers=args.workers, collate_fn=collate_fn, pin_memory=True,
-        )
-    val_loader = DataLoader(
-        val_ds, batch_size=args.batch_size, shuffle=False,
-        num_workers=args.workers, collate_fn=collate_fn, pin_memory=True,
-    )
+        if is_ddp:
+            train_sampler = DistributedRepeatSampler(
+                weights=base_sampler.weights,
+                num_samples=len(train_ds),
+                num_replicas=world_size,
+                rank=rank,
+                seed=args.seed,
+            )
+            train_loader = DataLoader(
+                train_ds, batch_size=args.batch_size, sampler=train_sampler,
+                num_workers=args.workers, collate_fn=collate_fn, pin_memory=pin_mem,
+                persistent_workers=pers_w,
+            )
+        else:
+            train_sampler = None
+            train_loader = DataLoader(
+                train_ds, batch_size=args.batch_size, sampler=base_sampler,
+                num_workers=args.workers, collate_fn=collate_fn, pin_memory=pin_mem,
+                persistent_workers=pers_w,
+            )
 
-    will_resume = bool(args.resume and (args.resume == "auto" or Path(args.resume).is_file()))
+    if is_ddp:
+        val_subset = Subset(val_ds, list(range(rank, len(val_ds), world_size)))
+        val_loader = DataLoader(
+            val_subset, batch_size=args.batch_size, shuffle=False,
+            num_workers=args.workers, collate_fn=collate_fn, pin_memory=pin_mem,
+            persistent_workers=pers_w,
+        )
+    else:
+        val_loader = DataLoader(
+            val_ds, batch_size=args.batch_size, shuffle=False,
+            num_workers=args.workers, collate_fn=collate_fn, pin_memory=pin_mem,
+            persistent_workers=pers_w,
+        )
+
     load_pretrained_now = args.pretrained and not will_resume
     dim_ffn = int(m_cfg.get("dim_feedforward", args.hidden_dim * 4))
-    model = CompactMask2Former(
-        num_classes=NUM_CLASSES, num_queries=args.num_queries, hidden_dim=args.hidden_dim,
-        num_layers=decoder_layers, dim_feedforward=dim_ffn, backbone_name=args.backbone,
-        pixel_decoder_type=args.pixel_decoder, pretrained_backbone=load_pretrained_now,
-        use_detail_stem=bool(m_cfg.get("use_detail_stem", True)),
-        use_halo=not args.no_halo,
-        use_two_stage=not args.no_two_stage,
-    ).to(device)
-    if load_pretrained_now and not args.allow_random_init and not getattr(model.backbone, "pretrained_loaded", False):
-        raise RuntimeError(
-            "Pretrained ConvNeXt-Pico weights failed to load from `timm`. "
-            "Install `timm` / enable weight download or pass `--no-pretrained` / `--allow-random-init`."
-        )
+    # Only rank 0 downloads/reads pretrained backbone before DDP broadcast avoids cache races
+    if is_ddp and not is_main:
+        dist.barrier()
+        raw_model = CompactMask2Former(
+            num_classes=NUM_CLASSES, num_queries=args.num_queries, hidden_dim=args.hidden_dim,
+            num_layers=decoder_layers, dim_feedforward=dim_ffn, backbone_name=args.backbone,
+            pixel_decoder_type=args.pixel_decoder, pretrained_backbone=False,
+            use_detail_stem=bool(m_cfg.get("use_detail_stem", True)),
+            use_halo=not args.no_halo,
+            use_two_stage=not args.no_two_stage,
+        ).to(device)
+    else:
+        raw_model = CompactMask2Former(
+            num_classes=NUM_CLASSES, num_queries=args.num_queries, hidden_dim=args.hidden_dim,
+            num_layers=decoder_layers, dim_feedforward=dim_ffn, backbone_name=args.backbone,
+            pixel_decoder_type=args.pixel_decoder, pretrained_backbone=load_pretrained_now,
+            use_detail_stem=bool(m_cfg.get("use_detail_stem", True)),
+            use_halo=not args.no_halo,
+            use_two_stage=not args.no_two_stage,
+        ).to(device)
+        if load_pretrained_now and not args.allow_random_init and not getattr(raw_model.backbone, "pretrained_loaded", False):
+            raise RuntimeError(
+                "Pretrained ConvNeXt-Pico weights failed to load from `timm`. "
+                "Install `timm` / enable weight download or pass `--no-pretrained` / `--allow-random-init`."
+            )
+        if is_ddp:
+            dist.barrier()
 
     fg_priors = compute_fg_priors(train_ds.records)
     criterion = SetCriterion(
@@ -568,31 +741,29 @@ def main() -> None:
         use_pointrend=not args.no_pointrend, num_points=num_points, fg_priors=fg_priors,
     ).to(device)
 
-    optimizer = build_optimizer(model, lr=args.lr, backbone_lr=args.backbone_lr, weight_decay=args.weight_decay)
+    optimizer = build_optimizer(raw_model, lr=args.lr, backbone_lr=args.backbone_lr, weight_decay=args.weight_decay)
     scheduler = optim.lr_scheduler.LambdaLR(optimizer, make_lr_lambda(args.warmup_epochs, args.epochs))
-    ema = ModelEMA(model, decay=args.ema_decay) if args.ema_decay > 0 else None
+    ema = ModelEMA(raw_model, decay=args.ema_decay) if (args.ema_decay > 0 and is_main) else None
 
-    p_inf = model.count_parameters()["params_inference"]
+    p_inf = raw_model.count_parameters()["params_inference"]
     e_i = compute_efficiency_multiplier(p_inf)
-    print(f"\n=== Training {run_name.upper()} on {device} ===")
-    print(f"Config: {model.get_config()}")
-    print(f"ClsLoss={args.cls_loss} | PointRend={not args.no_pointrend} | BndWt={args.boundary_weight}")
-    print(f"Params: {p_inf:,} | E_i={e_i:.4f}x | EffBatch={args.batch_size * grad_accum}")
+    if is_main:
+        print(f"\n=== Training {run_name.upper()} on {device} (world_size={world_size}) ===")
+        print(f"Config: {raw_model.get_config()}")
+        print(f"ClsLoss={args.cls_loss} | PointRend={not args.no_pointrend} | BndWt={args.boundary_weight}")
+        print(f"Params: {p_inf:,} | E_i={e_i:.4f}x | EffBatch={global_step_batch * grad_accum}")
 
     best_utility = -1.0
     start_epoch = 1
     history: List[Dict[str, Any]] = []
-    best_ckpt = out_dir / f"best_{run_name}.ckpt"
-    latest_ckpt = out_dir / f"latest_{run_name}.ckpt"
-    hist_path = out_dir / f"{run_name}_history.json"
 
-    if args.resume == "auto":
-        args.resume = str(latest_ckpt) if latest_ckpt.is_file() else (str(best_ckpt) if best_ckpt.is_file() else None)
-    if args.resume and Path(args.resume).is_file():
-        ck = torch.load(args.resume, map_location=device, weights_only=False)
-        model.load_state_dict(ck["state_dict"])
-        if ema is not None and "ema_state_dict" in ck:
+    if will_resume:
+        ck = torch.load(args.resume, map_location="cpu", weights_only=False)
+        raw_model.load_state_dict(ck.get("raw_state_dict", ck["state_dict"]))
+        if ema is not None and "ema_state_dict" in ck and ck["ema_state_dict"] is not None:
             ema.ema.load_state_dict(ck["ema_state_dict"])
+        elif ema is not None:
+            ema.ema.load_state_dict(ck["state_dict"])
         if "optimizer_state" in ck:
             optimizer.load_state_dict(ck["optimizer_state"])
         if "scheduler_state" in ck:
@@ -602,98 +773,137 @@ def main() -> None:
         start_epoch = int(ck.get("epoch", 0)) + 1
         best_utility = float(ck.get("best_utility", -1.0))
         history = [h for h in ck.get("history", []) if h.get("epoch", 0) < start_epoch]
-        print(f"Resumed {run_name} at epoch {start_epoch} (best_utility={best_utility:.4f}).")
+        if is_main:
+            print(f"Resumed {run_name} at epoch {start_epoch} (best_utility={best_utility:.4f}).")
+
+    if is_ddp:
+        train_model: nn.Module = DDP(
+            raw_model,
+            device_ids=[local_rank] if device.type == "cuda" else None,
+            output_device=local_rank if device.type == "cuda" else None,
+            find_unused_parameters=False,
+        )
+    else:
+        train_model = raw_model
+
+    set_seed(args.seed + rank)
 
     for epoch in range(start_epoch, args.epochs + 1):
-        if hasattr(model.backbone, "freeze_early_stages"):
-            model.backbone.freeze_early_stages(freeze=(epoch <= args.freeze_stem_epochs))
+        if train_sampler is not None and hasattr(train_sampler, "set_epoch"):
+            train_sampler.set_epoch(epoch)
+        freeze_stem = epoch <= args.freeze_stem_epochs
+        if not is_ddp and hasattr(raw_model.backbone, "freeze_early_stages"):
+            raw_model.backbone.freeze_early_stages(freeze=freeze_stem)
 
         t0 = time.time()
         tr_losses = train_one_epoch(
-            model, criterion, train_loader, optimizer, device, scaler, use_amp,
+            train_model, criterion, train_loader, optimizer, device, scaler, use_amp,
             grad_clip=args.grad_clip, grad_accum_steps=grad_accum, epoch=epoch,
             ema=ema, print_freq=args.print_freq,
+            is_ddp=is_ddp, is_main=is_main, raw_model=raw_model, freeze_stem=freeze_stem,
         )
         scheduler.step()
 
-        eval_model = ema.ema if ema is not None else model
-        do_inst = (epoch % args.inst_val_freq == 0) or (epoch == args.epochs) or (epoch == 1)
+        if is_ddp and dist.is_initialized():
+            seesaw_mod = getattr(criterion.cls_loss, "seesaw", None)
+            if seesaw_mod is not None and hasattr(seesaw_mod, "fg_counts"):
+                dist.all_reduce(seesaw_mod.fg_counts, op=dist.ReduceOp.AVG)
+            elif getattr(criterion.cls_loss, "mode", "") == "logit_adj" and not getattr(criterion.cls_loss, "fixed_priors", True):
+                dist.all_reduce(criterion.cls_loss.fg_counts, op=dist.ReduceOp.AVG)
+
+        eval_model = ema.ema if (ema is not None and is_main) else raw_model
+        do_inst = (epoch % args.inst_val_freq == 0) or (epoch == args.epochs)
         val_metrics = validate(
             eval_model, val_loader, device,
             score_thresh=args.val_thresh, eval_instances=do_inst, criterion=criterion,
+            use_amp=use_amp, is_ddp=is_ddp, rank=rank,
         )
         elapsed = time.time() - t0
 
-        score_u = val_metrics.get("utility_joint")
-        is_better = score_u is not None and float(score_u) > best_utility
-        if is_better:
-            best_utility = float(score_u)
-        log_row = {
-            "epoch": epoch,
-            "lr": round(optimizer.param_groups[2]["lr"], 8),
-            **{f"train_{k}": round(v, 5) for k, v in tr_losses.items()},
-            **{f"val_{k}": v for k, v in val_metrics.items()},
-        }
-        history.append(log_row)
-        hist_path.write_text(json.dumps(history, indent=2))
+        if is_main:
+            score_u = val_metrics.get("utility_joint")
+            is_better = score_u is not None and float(score_u) > best_utility
+            if is_better:
+                best_utility = float(score_u)
+            log_row = {
+                "epoch": epoch,
+                "lr": round(optimizer.param_groups[2]["lr"], 8),
+                **{f"train_{k}": round(v, 5) for k, v in tr_losses.items()},
+                **{f"val_{k}": v for k, v in val_metrics.items()},
+            }
+            history.append(log_row)
+            hist_path.write_text(json.dumps(history, indent=2))
 
-        ckpt_payload = {
-            "epoch": epoch,
-            "run_id": args.run,
-            "run_name": run_name,
-            "model_config": model.get_config(),
-            "params_inference": p_inf,
-            "efficiency_E_i": e_i,
-            "state_dict": eval_model.state_dict(),
-            "raw_state_dict": model.state_dict(),
-            "ema_state_dict": ema.ema.state_dict() if ema is not None else None,
-            "optimizer_state": optimizer.state_dict(),
-            "scheduler_state": scheduler.state_dict(),
-            "criterion_state": criterion.state_dict(),
-            "val_metrics": val_metrics,
-            "best_utility": best_utility,
-            "history": history,
-            "metadata": {
+            meta_dict = {
                 "threshold": args.val_thresh,
                 "instance_threshold": args.val_thresh,
                 "seed": args.seed,
                 "cls_loss": args.cls_loss,
                 "use_pointrend": not args.no_pointrend,
                 "boundary_weight": args.boundary_weight,
-                "pretrained_loaded": getattr(model.backbone, "pretrained_loaded", False),
-                "pretrained_variant": getattr(model.backbone, "pretrained_variant", None),
-                "pretrained_tensors_matched": getattr(model.backbone, "pretrained_tensors_matched", "0/0"),
-            },
+                "pretrained_loaded": getattr(raw_model.backbone, "pretrained_loaded", False),
+                "pretrained_variant": getattr(raw_model.backbone, "pretrained_variant", None),
+                "pretrained_tensors_matched": getattr(raw_model.backbone, "pretrained_tensors_matched", "0/0"),
+            }
+            best_payload = {
+                "epoch": epoch,
+                "run_id": args.run,
+                "run_name": run_name,
+                "model_config": raw_model.get_config(),
+                "params_inference": p_inf,
+                "efficiency_E_i": e_i,
+                "state_dict": eval_model.state_dict(),
+                "criterion_state": criterion.state_dict(),
+                "val_metrics": val_metrics,
+                "best_utility": best_utility,
+                "history": history,
+                "metadata": meta_dict,
+            }
+            latest_payload = {
+                **best_payload,
+                "raw_state_dict": raw_model.state_dict(),
+                "ema_state_dict": ema.ema.state_dict() if ema is not None else None,
+                "optimizer_state": optimizer.state_dict(),
+                "scheduler_state": scheduler.state_dict(),
+            }
+            torch.save(latest_payload, latest_ckpt)
+            if is_better:
+                torch.save(best_payload, best_ckpt)
+
+            inst_str = (
+                f" | F1_inst={val_metrics['f1_iou50']:.4f} AP50={val_metrics['AP50']:.4f} Joint={val_metrics['utility_joint']:.4f}"
+                if do_inst and "f1_iou50" in val_metrics else ""
+            )
+            print(
+                f"[Epoch {epoch:3d}/{args.epochs}] loss={tr_losses['loss_total']:.4f} | "
+                f"F1_sem={val_metrics['macro_f1']:.4f} mIoU={val_metrics['mIoU']:.4f} C1={val_metrics['utility_C1']:.4f}"
+                f"{inst_str} | {elapsed:.0f}s",
+                flush=True,
+            )
+
+        if is_ddp:
+            dist.barrier()
+
+    if is_main:
+        best_data = torch.load(best_ckpt, map_location="cpu", weights_only=False)
+        stats_out = {
+            "run_id": args.run,
+            "run_name": run_name,
+            "model_config": raw_model.get_config(),
+            "params_inference": p_inf,
+            "efficiency_E_i": e_i,
+            "best_epoch": best_data["epoch"],
+            "best_utility": best_utility,
+            "val_metrics": best_data["val_metrics"],
+            "checkpoint": str(best_ckpt),
+            "history": str(hist_path),
         }
-        torch.save(ckpt_payload, latest_ckpt)
-        if is_better:
-            torch.save(ckpt_payload, best_ckpt)
+        (out_dir / f"{run_name}_stats.json").write_text(json.dumps(stats_out, indent=2))
+        print(f"\nTraining Finished ({run_name}) -> Best Utility {best_utility:.4f} @ Ep {best_data['epoch']}")
 
-        inst_str = (
-            f" | F1_inst={val_metrics['f1_iou50']:.4f} AP50={val_metrics['AP50']:.4f} Joint={val_metrics['utility_joint']:.4f}"
-            if do_inst and "f1_iou50" in val_metrics else ""
-        )
-        print(
-            f"[Epoch {epoch:3d}/{args.epochs}] loss={tr_losses['loss_total']:.4f} | "
-            f"F1_sem={val_metrics['macro_f1']:.4f} mIoU={val_metrics['mIoU']:.4f} C1={val_metrics['utility_C1']:.4f}"
-            f"{inst_str} | {elapsed:.0f}s"
-        )
-
-    best_data = torch.load(best_ckpt, map_location="cpu", weights_only=False)
-    stats_out = {
-        "run_id": args.run,
-        "run_name": run_name,
-        "model_config": model.get_config(),
-        "params_inference": p_inf,
-        "efficiency_E_i": e_i,
-        "best_epoch": best_data["epoch"],
-        "best_utility": best_utility,
-        "val_metrics": best_data["val_metrics"],
-        "checkpoint": str(best_ckpt),
-        "history": str(hist_path),
-    }
-    (out_dir / f"{run_name}_stats.json").write_text(json.dumps(stats_out, indent=2))
-    print(f"\nTraining Finished ({run_name}) -> Best Utility {best_utility:.4f} @ Ep {best_data['epoch']}")
+    if is_ddp and dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

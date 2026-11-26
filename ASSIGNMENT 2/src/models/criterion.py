@@ -41,7 +41,7 @@ class SetCriterion(nn.Module):
             cost_class=weight_class,
             cost_mask=weight_mask,
             cost_dice=weight_dice,
-            num_points=num_points,
+            num_points=min(num_points, 4096),
             bias_fg=use_pointrend,
         )
         self.weight_class = weight_class
@@ -285,9 +285,8 @@ class SetCriterion(nn.Module):
         tgt_cat = torch.cat(all_tgt, dim=0).float()
         val_cat = (valid_masks[torch.tensor(batch_ids, dtype=torch.long, device=device)] | (tgt_cat > 0.5)) if valid_masks is not None else None
 
-        # On dense PCB batches at 1024x1024 (M_tot >= ~60 masks across 7 layers), checkpointing avoids holding
-        # 7 simultaneous copies of sigmoid/PointRend/2-scale boundary activations in GPU VRAM.
-        if self.training and torch.is_grad_enabled() and pred_cat.numel() >= 4_000_000:
+        # Only checkpoint _loss_masks_core on extreme >180-object batches (>12M elems) instead of every normal PCB tile
+        if self.training and torch.is_grad_enabled() and pred_cat.numel() >= 12_000_000:
             return grad_checkpoint(
                 self._loss_masks_core, pred_cat, tgt_cat, val_cat,
                 use_reentrant=False, preserve_rng_state=True,

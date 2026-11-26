@@ -338,8 +338,8 @@ class HaloMaskedTransformerDecoder(nn.Module):
             pos_map = pos_maps[scale_idx]
             halo_k = self.scale_halo_kernels[scale_idx] if scale_idx < len(self.scale_halo_kernels) else 1
 
-            # Checkpoint high-token p4/p3 layers (HW >= 4096) during training so dense attention maps don't stack in VRAM
-            if self.training and torch.is_grad_enabled() and feat_map.shape[-2] * feat_map.shape[-1] >= 4096:
+            # Checkpoint only high-token p3 layers (HW >= 16384; 200 MiB/branch) to keep VRAM ~6 GB without p4 recompute
+            if self.training and torch.is_grad_enabled() and feat_map.shape[-2] * feat_map.shape[-1] >= 16384:
                 query, cls_halo_delta = grad_checkpoint(
                     layer, query, query_pos, feat_map, pos_map, cur_prob, halo_k,
                     use_reentrant=False,

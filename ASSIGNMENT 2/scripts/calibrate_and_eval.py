@@ -30,6 +30,8 @@ from src.evaluation.diagnostic_metrics import (
     calibrate_shrinkage_thresholds,
     compute_dataset_instance_metrics,
     extract_fullres_gt_instances,
+    extract_model_instance_preds,
+    pack_crop_mask,
 )
 from src.models.criterion import SetCriterion
 from src.models.mask2former import build_student_model
@@ -155,67 +157,52 @@ def main() -> None:
     val_losses: List[float] = []
 
     t0 = time.time()
-    with torch.no_grad():
+    amp_dev = "cuda" if device.type == "cuda" else "cpu"
+    use_amp = device.type == "cuda"
+    with torch.inference_mode():
         for batch in loader:
-            images = batch["images"].to(device)
-            semantics = batch["semantics"].to(device)
+            images = batch["images"].to(device, non_blocking=True)
+            semantics = batch["semantics"].to(device, non_blocking=True)
             targets_dev = [
-                {"labels": t["labels"].to(device), "masks": t["masks"].to(device)}
+                {"labels": t["labels"].to(device, non_blocking=True), "masks": t["masks"].to(device, non_blocking=True)}
                 for t in batch["targets"]
             ]
             H, W = semantics.shape[-2:]
-            outputs = model(images)
-            loss_dict = criterion(outputs, targets_dev, semantic_gt=semantics)
-            val_losses.append(float(loss_dict["loss_total"].item()))
-            out = outputs[-1]
+            with torch.amp.autocast(amp_dev, enabled=use_amp):
+                outputs = model(images)
+                loss_dict = criterion(outputs, targets_dev, semantic_gt=semantics)
+                val_losses.append(float(loss_dict["loss_total"].item()))
+                out = outputs[-1]
 
-            sem_probs = model.semantic_probs_from_outputs(out["pred_logits"], out["pred_masks"], (H, W))
-            max_p, max_c = sem_probs.max(dim=1)
+                sem_probs = model.semantic_probs_from_outputs(out["pred_logits"], out["pred_masks"], (H, W))
+                max_p, max_c = sem_probs.max(dim=1)
             gt_np = semantics.cpu().numpy()
             mp_np = max_p.cpu().numpy()
-            mc_np = max_c.cpu().numpy()
+            mc_np = max_c.to(torch.uint8).cpu().numpy()
 
             for t in taus:
-                pr = mc_np.copy() + 1
+                pr = mc_np + 1
                 pr[mp_np < t] = 0
                 for b in range(images.shape[0]):
                     sem_accs[t].update(pr[b], gt_np[b])
 
-            probs = torch.softmax(out["pred_logits"].float(), dim=-1)
-            fg_sc, fg_id = probs[:, :, 1:].max(dim=-1)
-            fg_id = fg_id + 1
-            masks_up = torch.nn.functional.interpolate(
-                out["pred_masks"].float(), size=(H, W), mode="bilinear", align_corners=False
-            ).sigmoid()
-
+            logits = out["pred_logits"].float()
+            masks = out["pred_masks"].float()
             rec_indices = batch.get("record_indices", [])
             for b in range(images.shape[0]):
-                b_preds = []
-                for q in range(out["pred_logits"].shape[1]):
-                    sc = float(fg_sc[b, q].item())
-                    if sc < 0.05:
-                        continue
-                    bm = (masks_up[b, q] >= mask_thresh).cpu().numpy().astype(bool)
-                    area = int(bm.sum())
-                    if area < 4:
-                        continue
-                    ys, xs = np.where(bm)
-                    x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max() + 1), int(ys.max() + 1)
-                    b_preds.append({
-                        "category_id": int(fg_id[b, q].item()),
-                        "score": sc,
-                        "bbox": [x1, y1, x2, y2],
-                        "crop_mask": bm[y1:y2, x1:x2],
-                        "area": area,
-                    })
-                preds_all.append(b_preds)
+                preds_all.append(
+                    extract_model_instance_preds(
+                        logits[b], masks[b], (H, W),
+                        score_floor=0.05, mask_thresh=mask_thresh, max_keep=200, compress_masks=True,
+                    )
+                )
 
                 rec = val_ds.records[int(rec_indices[b])]
                 inst_rel = rec.get("instance_map", "")
                 inst_path = (val_ds.tiles_dir / inst_rel) if inst_rel else None
                 if inst_path is not None and inst_path.is_file() and rec.get("objects") is not None:
                     gt_inst = np.array(Image.open(inst_path), dtype=np.uint16)
-                    b_gts = extract_fullres_gt_instances(gt_inst, rec["objects"])
+                    b_gts = extract_fullres_gt_instances(gt_inst, rec["objects"], compress_masks=True)
                 else:
                     tl = batch["targets"][b]["labels"].numpy()
                     tm4 = batch["targets"][b]["masks"].numpy()
@@ -231,7 +218,7 @@ def main() -> None:
                         x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max() + 1), int(ys.max() + 1)
                         b_gts.append({
                             "category_id": int(tl[gi]), "bbox": [x1, y1, x2, y2],
-                            "crop_mask": gm[y1:y2, x1:x2], "area": area,
+                            "crop_mask_z": pack_crop_mask(gm[y1:y2, x1:x2]), "area": area,
                         })
                 gts_all.append(b_gts)
 

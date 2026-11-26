@@ -137,9 +137,10 @@ class HungarianMatcher(nn.Module):
     @staticmethod
     def _batch_sigmoid_ce_cost(inputs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         hw = max(1, inputs.shape[1])
-        pos = F.binary_cross_entropy_with_logits(inputs, torch.ones_like(inputs), reduction="none")
-        neg = F.binary_cross_entropy_with_logits(inputs, torch.zeros_like(inputs), reduction="none")
-        return (torch.einsum("qp,mp->qm", pos, targets) + torch.einsum("qp,mp->qm", neg, 1.0 - targets)) / hw
+        # Exact identity: pos*t + neg*(1-t) = (pos - neg)*t + neg = (-x)*t + softplus(x) (2x fewer ops/tensors)
+        neg = F.softplus(inputs)
+        cost = -torch.einsum("qp,mp->qm", inputs, targets) + neg.sum(dim=-1, keepdim=True)
+        return cost / hw
 
     @staticmethod
     def _batch_dice_cost(inputs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
