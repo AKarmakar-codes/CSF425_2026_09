@@ -113,9 +113,16 @@ def audit_architecture(
     assert not no_grad_params, f"Parameters without gradient: {no_grad_params[:5]}"
 
     # Test semantic & instance inference helpers + deterministic eval-mode standalone parity
+    import time
     model.eval()
-    with torch.no_grad():
+    with torch.inference_mode():
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t_inf0 = time.perf_counter()
         ref_outputs = model(images)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        inf_ms = (time.perf_counter() - t_inf0) * 1000.0
         sem = model.predict_semantic(images, score_thresh=0.25)
         insts = model.predict_instance(images, score_thresh=0.25)
         s_log, s_msk = sem_standalone(images)
@@ -128,7 +135,7 @@ def audit_architecture(
     assert len(insts) == 2
 
     print("Grad-CAM Hook, Backward Flow, PointRend Criterion, Standalone Parity, & Dual Inference: PASS")
-    print(f"STATUS: PASS | params_inference={p_inf:,} | E_i={e_i:.4f}\n")
+    print(f"STATUS: PASS | params_inference={p_inf:,} | E_i={e_i:.4f} | eval_fwd_{img_size}_B2={inf_ms:.1f}ms\n")
     return True
 
 
@@ -184,6 +191,22 @@ def profile_training_step_1024(
         f"1024x1024 B=2 Step: PASS | time={dt:.2f}s | {mem_note} | "
         f"p3_attn_score_per_branch={p3_score_mib:.1f} MiB (p3 decoder layers gradient-checkpointed; p4 not checkpointed)"
     )
+
+    model.eval()
+    img1 = images[:1]
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.synchronize(device)
+    t_inf0 = time.perf_counter()
+    with torch.inference_mode(), torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+        _ = model(img1)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        inf_mem = f"cuda_peak={torch.cuda.max_memory_allocated(device) / (1024 ** 2):.1f} MiB"
+    else:
+        inf_mem = f"cpu_max_rss={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0:.1f} MiB"
+    inf_ms = (time.perf_counter() - t_inf0) * 1000.0
+    print(f"1024x1024 B=1 Inference: PASS | time={inf_ms:.1f}ms | {inf_mem}")
 
 
 def main() -> None:

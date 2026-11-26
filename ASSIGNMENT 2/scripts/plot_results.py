@@ -165,8 +165,9 @@ def render_chart(
         save_svg_png(out_dir, filename, svg)
         return False
 
-    W, H = 1200, 720
-    L, R, T, B = 110, 1150, 80, 520
+    legend_rows = max(1, (len(series) + 2) // 3)
+    W, B, T, L, R = 1200, 520, 80, 110, 1150
+    H = max(720, B + 115 + legend_rows * 24)
     xs, ys = [p[0] for p in pts], [p[1] for p in pts]
     xmin, xmax = min(xs), max(xs)
     ymin, ymax = min(ys), max(ys)
@@ -250,32 +251,69 @@ def main() -> None:
             if best_c2 > 0:
                 trade_s.append({"label": f"{name} C2", "segments": [[(r["params_inference"], best_c2)]]})
 
-    thr_s = []
+    thr_s, per_cls_thr_s = [], []
     for tp in [resolve_path(x) for x in args.threshold_data]:
         if not tp.is_file():
             continue
-        rows = json.loads(tp.read_text()).get("val_metrics", {}).get("threshold_sweep", [])
-        rows = sorted(rows, key=lambda r: float(r.get("threshold", 0)))
-        for k, lbl in (("macro_f1", "Sem F1"), ("f1_iou50", "Inst F1"), ("AP50", "AP50")):
+        vm = json.loads(tp.read_text()).get("val_metrics", {})
+        rows = sorted(vm.get("threshold_sweep", []), key=lambda r: float(r.get("threshold", 0)))
+        for k, lbl in (
+            ("macro_precision", "Sem Precision"),
+            ("macro_recall", "Sem Recall"),
+            ("macro_f1", "Sem F1"),
+            ("mIoU", "mIoU"),
+            ("precision", "Inst Precision"),
+            ("recall", "Inst Recall"),
+            ("f1_iou50", "Inst F1"),
+            ("AP50", "AP50"),
+            ("matched_mean_dice", "Matched Dice"),
+        ):
             pts = [(float(r["threshold"]), float(r[k])) for r in rows if k in r]
             if pts:
                 thr_s.append({"label": f"{tp.stem}: {lbl}", "segments": [pts]})
+
+        # Per-class P/R/F1 vs threshold [0, 1] for highest-support and lowest-support active classes
+        cls_rows = vm.get("per_class", [])
+        if cls_rows:
+            def _sup(r: dict[str, Any]) -> int:
+                return int(r.get("gt_pixels") or (int(r.get("tp", 0)) + int(r.get("fn", 0))))
+            ranked_cls = sorted([r for r in cls_rows if _sup(r) > 0], key=_sup, reverse=True)
+            chosen_names: list[str] = []
+            for r in ranked_cls[:2] + ranked_cls[-2:]:
+                cname = str(r.get("class_code", ""))
+                if cname and cname not in chosen_names:
+                    chosen_names.append(cname)
+            for cname in chosen_names:
+                for metric_k, m_lbl in (("precision", "P"), ("recall", "R"), ("f1", "F1")):
+                    cpts = [
+                        (float(r["threshold"]), float(r["per_class_prf"][cname][metric_k]))
+                        for r in rows
+                        if isinstance(r.get("per_class_prf"), dict) and cname in r["per_class_prf"]
+                    ]
+                    if cpts:
+                        per_cls_thr_s.append({"label": f"{tp.stem.replace('_stats', '')} {cname} {m_lbl}", "segments": [cpts]})
 
     cls_s, cls_ticks = [], None
     for cp in [resolve_path(x) for x in args.class_data]:
         if not cp.is_file():
             continue
         rows = json.loads(cp.read_text()).get("val_metrics", {}).get("per_class", [])
-        pts = [(i, float(r["f1"])) for i, r in enumerate(rows) if number(r.get("f1")) is not None]
-        if pts:
-            cls_ticks = [(i, str(r.get("class_code", i))) for i, r in enumerate(rows)]
-            cls_s.append({"label": cp.stem, "segments": [pts]})
+        if not rows:
+            continue
+        cls_ticks = [(i, str(r.get("class_code", i))) for i, r in enumerate(rows)]
+        for k, lbl in (("precision", "Precision"), ("recall", "Recall"), ("f1", "F1")):
+            pts = [(i, float(r[k])) for i, r in enumerate(rows) if number(r.get(k)) is not None]
+            if pts:
+                cls_s.append({"label": f"{cp.stem}: {lbl}", "segments": [pts]})
 
     gen = {
         "loss_curves.png": render_chart(out_dir, "loss_curves.png", "Training Loss", "Epoch", "Loss", loss_s),
         "validation_metrics.png": render_chart(out_dir, "validation_metrics.png", "Source Validation Metrics", "Epoch", "Score", val_s),
-        "threshold_sweeps.png": render_chart(out_dir, "threshold_sweeps.png", "Threshold Sweep (Source Val)", "Confidence Threshold", "Score", thr_s),
-        "class_metrics.png": render_chart(out_dir, "class_metrics.png", "Per-Class F1", "Class", "F1", cls_s, x_ticks=cls_ticks),
+        "threshold_sweeps.png": render_chart(out_dir, "threshold_sweeps.png", "P/R/F1 & Metric Threshold Sweep (Source Val)", "Confidence Threshold", "Score", thr_s),
+        "per_class_threshold_sweeps.png": render_chart(
+            out_dir, "per_class_threshold_sweeps.png", "Per-Class P/R/F1 vs Threshold", "Confidence Threshold", "Score", per_cls_thr_s
+        ),
+        "class_metrics.png": render_chart(out_dir, "class_metrics.png", "Per-Class Precision / Recall / F1", "Class", "Score", cls_s, x_ticks=cls_ticks),
         "ablation_tradeoff.png": render_chart(out_dir, "ablation_tradeoff.png", "Ablation Tradeoff (C1 & C2)", "Inference Params", "Utility (C1 / C2)", trade_s),
     }
     manifest = {

@@ -181,7 +181,11 @@ def main() -> None:
     gts_all: List[List[Dict[str, Any]]] = []
     val_losses: List[float] = []
 
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     t0 = time.time()
+    forward_sec = 0.0
+    n_tiles = 0
     amp_dev = "cuda" if device.type == "cuda" else "cpu"
     use_amp = device.type == "cuda"
     with torch.inference_mode():
@@ -194,12 +198,19 @@ def main() -> None:
             ]
             H, W = semantics.shape[-2:]
             with torch.amp.autocast(amp_dev, enabled=use_amp):
+                if use_amp:
+                    torch.cuda.synchronize(device)
+                t_inf0 = time.perf_counter()
                 outputs = model(images)
+                out = outputs[-1]
+                sem_probs = model.semantic_probs_from_outputs(out["pred_logits"], out["pred_masks"], (H, W))
+                if use_amp:
+                    torch.cuda.synchronize(device)
+                forward_sec += time.perf_counter() - t_inf0
+                n_tiles += int(images.shape[0])
                 loss_dict = criterion(outputs, targets_dev, semantic_gt=semantics)
                 val_losses.append(float(loss_dict["loss_total"].item()))
-                out = outputs[-1]
 
-                sem_probs = model.semantic_probs_from_outputs(out["pred_logits"], out["pred_masks"], (H, W))
                 max_p, max_c = sem_probs.max(dim=1)
             gt_np = semantics.cpu().numpy()
             mp_np = max_p.cpu().numpy()
@@ -248,6 +259,8 @@ def main() -> None:
                 gts_all.append(b_gts)
 
     runtime = round(time.time() - t0, 2)
+    inference_ms_per_tile = round(1000.0 * forward_sec / max(1, n_tiles), 2)
+    peak_vram_mb = round(float(torch.cuda.max_memory_allocated(device)) / (1024.0 ** 2), 1) if device.type == "cuda" else 0.0
     val_loss_mean = round(float(np.mean(val_losses)), 5) if val_losses else None
 
     sem_sweep = []
@@ -256,12 +269,19 @@ def main() -> None:
         res = sem_accs[t].compute()
         sem_sweep.append({
             "threshold": t,
+            "macro_precision": res["macro_precision"],
+            "macro_recall": res["macro_recall"],
             "macro_f1": res["macro_f1"],
             "mIoU": res["mIoU"],
             "utility_C1": res["utility_C1"],
             "macro_f1_all_seen": res["macro_f1_all_seen"],
             "utility_C1_all_seen": res["utility_C1_all_seen"],
             "hallucinated_absent_pixels": res["hallucinated_absent_pixels"],
+            "per_class_prf": {
+                c: {"precision": v["precision"], "recall": v["recall"], "f1": v["f1"]}
+                for c, v in res["per_class"].items()
+                if v["gt_pixels"] > 0
+            },
         })
         for cid, cname in enumerate(CLASSES, 1):
             cinfo = res["per_class"][cname]
@@ -290,10 +310,19 @@ def main() -> None:
         ir = compute_dataset_instance_metrics(preds_all, gts_all, score_thresh=t)
         inst_sweep.append({
             "threshold": t,
+            "precision": ir["precision"],
+            "recall": ir["recall"],
             "f1_iou50": ir["f1_iou50"],
             "AP50": ir["AP50"],
             "mAP50_95": ir["mAP50_95"],
             "utility_C2": ir["utility_C2"],
+            "matched_mean_iou": ir["matched_mean_iou"],
+            "matched_mean_dice": ir["matched_mean_dice"],
+            "per_class_prf": {
+                c: {"precision": v["precision"], "recall": v["recall"], "f1": v["f1"]}
+                for c, v in ir["per_class_f1"].items()
+                if (v["tp"] + v["fn"]) > 0
+            },
         })
         for cid, cname in enumerate(CLASSES, 1):
             cinfo = ir["per_class_f1"].get(cname)
@@ -317,7 +346,10 @@ def main() -> None:
         inst_class_thresholds = None
         inst_full = inst_scalar
 
-    p_inf = model.count_parameters()["params_inference"]
+    p_counts = model.count_parameters()
+    p_tot = p_counts["params_total"]
+    p_inf = p_counts["params_inference"]
+    p_trn = p_counts["params_trainable"]
     e_i = compute_efficiency_multiplier(p_inf)
 
     if args.out_run_stats:
@@ -331,21 +363,32 @@ def main() -> None:
                 "source validation scores measure agreement with these prepared labels, not human-verified instance polygons."
             ),
             "model_config": model.get_config(),
+            "params_total": p_tot,
             "params_inference": p_inf,
+            "params_trainable": p_trn,
+            "runtime_sec": runtime,
+            "inference_ms_per_tile": inference_ms_per_tile,
+            "peak_vram_mb": peak_vram_mb,
             "efficiency_E_i": round(e_i, 4),
             "best_epoch": ckpt.get("epoch", 0),
             "val_loss": val_loss_mean,
             "val_metrics": {
+                "macro_precision": sem_full.get("macro_precision"),
+                "macro_recall": sem_full.get("macro_recall"),
                 "macro_f1": sem_full["macro_f1"],
                 "mIoU": sem_full["mIoU"],
                 "utility_C1": sem_full["utility_C1"],
                 "macro_f1_all_seen": sem_full["macro_f1_all_seen"],
                 "utility_C1_all_seen": sem_full["utility_C1_all_seen"],
                 "hallucinated_absent_pixels": sem_full["hallucinated_absent_pixels"],
+                "precision": inst_full["precision"],
+                "recall": inst_full["recall"],
                 "f1_iou50": inst_full["f1_iou50"],
                 "AP50": inst_full["AP50"],
                 "mAP50_95": inst_full["mAP50_95"],
                 "utility_C2": inst_full["utility_C2"],
+                "matched_mean_iou": inst_full["matched_mean_iou"],
+                "matched_mean_dice": inst_full["matched_mean_dice"],
                 "utility_joint": round(0.5 * (sem_full["utility_C1_all_seen"] + inst_full["utility_C2"]), 4),
             },
             "semantic_threshold": tau_sem,
@@ -366,7 +409,9 @@ def main() -> None:
             "run_id": ckpt.get("run_id", 3),
             "run_name": ckpt.get("run_name", "run3_full"),
             "model_config": model.get_config(),
+            "params_total": p_tot,
             "params_inference": p_inf,
+            "params_trainable": p_trn,
             "efficiency_E_i": e_i,
             "state_dict": model.state_dict(),
             "source_tiles_fingerprint": tiles_fingerprint,
@@ -395,6 +440,8 @@ def main() -> None:
         "train_loss": ckpt.get("history", [{}])[-1].get("train_loss_total") if ckpt.get("history") else None,
         "val_loss": val_loss_mean,
         "val_metrics": {
+            "macro_precision": sem_full.get("macro_precision"),
+            "macro_recall": sem_full.get("macro_recall"),
             "macro_f1": sem_full["macro_f1"],
             "mIoU": sem_full["mIoU"],
             "utility_C1": sem_full["utility_C1"],
@@ -405,10 +452,12 @@ def main() -> None:
             "threshold_sweep": sem_sweep,
             "per_class": sem_per_class_rows,
         },
-        "params_total": p_inf,
+        "params_total": p_tot,
         "params_inference": p_inf,
-        "params_trainable": p_inf,
+        "params_trainable": p_trn,
         "runtime": runtime,
+        "inference_ms_per_tile": inference_ms_per_tile,
+        "peak_vram_mb": peak_vram_mb,
         "data_source": "official Graph-F + Graph-W source domain, physical-board stratified val",
         "threshold": tau_sem,
         "class_thresholds": sem_class_thresholds,
@@ -441,18 +490,23 @@ def main() -> None:
         "train_loss": ckpt.get("history", [{}])[-1].get("train_loss_total") if ckpt.get("history") else None,
         "val_loss": val_loss_mean,
         "val_metrics": {
+            "precision": inst_full["precision"],
+            "recall": inst_full["recall"],
             "f1_iou50": inst_full["f1_iou50"],
             "AP50": inst_full["AP50"],
             "mAP50_95": inst_full["mAP50_95"],
             "utility_C2": inst_full["utility_C2"],
             "matched_mean_iou": inst_full["matched_mean_iou"],
+            "matched_mean_dice": inst_full["matched_mean_dice"],
             "threshold_sweep": inst_sweep,
             "per_class": inst_per_class_rows,
         },
-        "params_total": p_inf,
+        "params_total": p_tot,
         "params_inference": p_inf,
-        "params_trainable": p_inf,
+        "params_trainable": p_trn,
         "runtime": runtime,
+        "inference_ms_per_tile": inference_ms_per_tile,
+        "peak_vram_mb": peak_vram_mb,
         "data_source": "official Graph-F + Graph-W source domain, physical-board stratified val",
         "threshold": tau_inst,
         "instance_class_thresholds": inst_class_thresholds,

@@ -120,6 +120,7 @@ class SemanticAccumulator:
     def compute(self) -> Dict[str, Any]:
         per_class: Dict[str, Dict[str, Any]] = {}
         f1_supported, iou_supported = [], []
+        p_supported, r_supported = [], []
         f1_seen_or_gt, iou_seen_or_gt = [], []
         hallucinated_absent_px = 0
 
@@ -136,6 +137,8 @@ class SemanticAccumulator:
             iou = float(tp / (tp + fp + fn)) if (tp + fp + fn) > 0 else 0.0
 
             if gt_pix > 0:
+                p_supported.append(p)
+                r_supported.append(r)
                 f1_supported.append(f1)
                 iou_supported.append(iou)
             elif fp > 0:
@@ -155,12 +158,16 @@ class SemanticAccumulator:
                 "pred_pixels": pred_pix,
             }
 
+        macro_p = float(np.mean(p_supported)) if p_supported else 0.0
+        macro_r = float(np.mean(r_supported)) if r_supported else 0.0
         macro_f1 = float(np.mean(f1_supported)) if f1_supported else 0.0
         macro_iou = float(np.mean(iou_supported)) if iou_supported else 0.0
         macro_f1_seen = float(np.mean(f1_seen_or_gt)) if f1_seen_or_gt else 0.0
         macro_iou_seen = float(np.mean(iou_seen_or_gt)) if iou_seen_or_gt else 0.0
 
         return {
+            "macro_precision": round(macro_p, 4),
+            "macro_recall": round(macro_r, 4),
             "macro_f1": round(macro_f1, 4),
             "mIoU": round(macro_iou, 4),
             "utility_C1": round(0.75 * macro_f1 + 0.25 * macro_iou, 4),
@@ -379,8 +386,11 @@ def compute_dataset_instance_metrics(
                 "precision": round(p_c, 4), "recall": round(r_c, 4), "f1": round(f1_c, 4),
             }
 
+    p_inst = (tot_tp / (tot_tp + tot_fp)) if (tot_tp + tot_fp) > 0 else 0.0
+    r_inst = (tot_tp / (tot_tp + tot_fn)) if (tot_tp + tot_fn) > 0 else 0.0
     f1_inst = (2.0 * tot_tp / (2.0 * tot_tp + tot_fp + tot_fn)) if (2 * tot_tp + tot_fp + tot_fn) > 0 else 0.0
     mean_matched_iou = float(np.mean(matched_ious)) if matched_ious else 0.0
+    mean_matched_dice = float(np.mean([2.0 * v / (1.0 + v) for v in matched_ious])) if matched_ious else 0.0
 
     # 3. Ranked COCO AP50 & mAP50:95 across full score spectrum
     ap_by_thr: Dict[float, List[float]] = {t: [] for t in iou_thresholds}
@@ -440,11 +450,14 @@ def compute_dataset_instance_metrics(
 
     return {
         "score_threshold": score_thresh,
+        "precision": round(p_inst, 4),
+        "recall": round(r_inst, 4),
         "f1_iou50": round(f1_inst, 4),
         "AP50": round(ap50, 4),
         "mAP50_95": round(map50_95, 4),
         "utility_C2": round(utility_c2, 4),
         "matched_mean_iou": round(mean_matched_iou, 4),
+        "matched_mean_dice": round(mean_matched_dice, 4),
         "tp": tot_tp,
         "fp": tot_fp,
         "fn": tot_fn,

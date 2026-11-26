@@ -132,7 +132,7 @@ Implemented in [`src/models/transformer_decoder.py`](src/models/transformer_deco
 2. **Stage 2 — Pre-LN Masked Transformer Decoder (`M_0` + Layers `1..6` Coarse-to-Fine `[1/32 -> 1/16 -> 1/8] × 2`):**
    * Initial image-conditioned $M_0$ predicted BEFORE Layer 0 using `query_0 * mask_features`.
    * Exact Mask2Former Pre-LN order: **Masked Cross-Attn -> Query Self-Attn -> FFN**, with 2D sinusoidal PE on image keys, detached binary masks, float32 softmax precision, and mandatory empty-row unblocking (`safe_allow`) when small masks downsample below `0.5`.
-   * **Memory Handling at `1024×1024` (`batch_size=2`):** The current implementation checkpoints only the high-token `p3` decoder layers (`16,384` tokens; about `200 MiB` fp32 score matrix per branch); `p4` layers (`4,096` tokens) are not checkpointed to reduce recomputation. Peak VRAM for the actual Sharanga GPU/MPS allocation remains to be measured with the preflight profile before committing to the full run.
+   * **Memory Handling at `1024×1024` (`batch_size=2`):** The current implementation checkpoints only the high-token `p3` decoder layers (`16,384` tokens; about `200 MiB` fp32 score matrix per branch); `p4` layers (`4,096` tokens) are not checkpointed to reduce recomputation. Both training and standalone inference timing/VRAM (`inference_ms_per_tile`, `ms_per_board`, `peak_vram_mb`) are profiled on the target GPU by `scripts/smoke_check.py --profile-1024`, `scripts/calibrate_and_eval.py`, and `inference_*.py` (`run_manifest.json`).
    * **Scale-Calibrated Dual-Branch Cross-Attention (`use_halo=True`):** Tight un-dilated mask $M_{l-1}$ feeds segmentation updates; shared-K/V gated residual halo branch dilates ONLY on fine maps (`scale_halo_kernels = (3, 3, 1)` for `1/8`, `1/16`, `1/32`) to feed `class_head`.
 
 #### Module 4 — Exact Measured Parameter Budget (`scripts/smoke_check.py`, `Q = 200, C = 192`)
@@ -173,6 +173,7 @@ Implemented in [`src/models/transformer_decoder.py`](src/models/transformer_deco
    * Keep query predictions with `cls != 0` and calibrated score `>= tau_c` (using source-validated shrinkage `instance_class_thresholds`) and foreground pixel area `>= 4`.
    * Apply cross-tile **class-aware Mask-IoU (`>0.50`) + containment (`>0.70`) NMS** while replacing tile-border clipped fragments whenever a non-border tile captures a larger complete component.
    * Paint non-overlapping instances via **area-descending Painter's Algorithm** onto pure `(0,0,0)` black `<board_id>_black_masks.png` (exact `DISPLAY_RGB`) plus separate `<board_id>_instances.png` with white contours and unique integer `instance_id`s (`uint16`).
+   * **Quantitative Validation Telemetry:** Source validation in [`scripts/calibrate_and_eval.py`](scripts/calibrate_and_eval.py) computes `macro_precision`, `macro_recall`, `macro_f1`, and `mIoU` for Q1, plus ranked `AP50`, 10-threshold COCO `mAP50_95`, `precision`, `recall`, `f1_iou50`, and matched-instance mask quality (`matched_mean_iou` and `matched_mean_dice = mean 2*IoU/(1+IoU)` over Hungarian TP matches at $\text{IoU} \ge 0.50$) for Q2, alongside `inference_ms_per_tile` and `peak_vram_mb`.
 
 ---
 
@@ -255,6 +256,8 @@ Run the clean 4-model single-architecture comparison under **identical source sp
   * `<board_id>_black_masks.png` (pure `(0,0,0)` black background, canonical `DISPLAY_RGB` colors, unique integer instance IDs in Q2)
   * `<board_id>_gradcam.png` (+ `<board_id>_gradcam_01..05.png` for Q2 $\ge 5$ instances across $\ge 3$ boards)
   * `<board_id>_instances.json` (Q2)
-  * `class_legend.png` and `run_manifest.json` (with `model_sha256`, CLI command, dimensions, software versions, calibrated `threshold`, timestamps)
-* [ ] **Measured JSON & Plots (Zero Fabrication):** `semantic_stats.json`, `instance_stats.json`, `data_mapping.json`, `results/plots/{loss_curves,validation_metrics,threshold_sweeps,class_metrics,ablation_tradeoff}.png` — 100% matching actual checkpoints and logged evaluation runs.
+  * `class_legend.png` and `run_manifest.json` (with `model_sha256`, `params_total`, `params_inference`, `params_trainable`, `runtime_sec`, `ms_per_board`, `peak_vram_mb`, CLI `command`, `tested_boards` dimensions, software versions, calibrated `threshold`, timestamps)
+* [ ] **Measured Experiment JSONs & Plots (Zero Fabrication):**
+  * `semantic_stats.json` and `instance_stats.json` carry all required Experiment JSON keys (`run_id`, `task`, `seed`, `train_loss`, `val_loss`, `val_metrics` including `AP50`, `mAP50_95`, `matched_mean_iou`, `matched_mean_dice`, `threshold_sweep`, `per_class`, plus `params_total`, `params_inference`, `params_trainable`, `runtime`, `inference_ms_per_tile`, `peak_vram_mb`, `data_source`, `threshold`, `checkpoint`, `teacher_version`, `pseudo_metrics`), plus `data_mapping.json`.
+  * `results/plots/{loss_curves,validation_metrics,threshold_sweeps,per_class_threshold_sweeps,class_metrics,ablation_tradeoff}.png` (+ `.svg` and `plot_manifest.json`) — covering aggregate & per-class P/R/F1 vs threshold `[0.05..1.00]`, per-class P/R/F1 bars/curves, and parameter-vs-utility ablation tradeoffs 100% matching actual checkpoints and logged evaluation runs.
 * [ ] **Zero-Shot Scientific Integrity:** Clear distinction between human-verified metrics, source-val metrics, and teacher pseudo-reference metrics ($F_1^{\text{ps}}, \text{mIoU}^{\text{ps}}, \text{AP}_{50}^{\text{ps}}$); zero target-domain tuning or Cherry-picking.

@@ -648,6 +648,8 @@ def main() -> None:
     t_start = time.time()
     dev_str = ("cuda:0" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
     device = torch.device(dev_str)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     ckpt_path = Path(args.checkpoint)
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
@@ -907,11 +909,18 @@ def main() -> None:
                 f">= {args.min_gradcam} instance Grad-CAMs (evaluated {len(img_files)} boards)."
             )
 
+    runtime_sec = round(time.time() - t_start, 3)
+    peak_vram_mb = round(float(torch.cuda.max_memory_allocated(device)) / (1024.0 ** 2), 1) if device.type == "cuda" else 0.0
     (out_dir / "run_manifest.json").write_text(json.dumps({
         "task": "instance",
         "tested_boards": tested_boards,
         "model_sha256": sha,
+        "params_total": int(ckpt.get("params_total", p_inf)),
         "params_inference": p_inf,
+        "params_trainable": int(ckpt.get("params_trainable", p_inf)),
+        "runtime_sec": runtime_sec,
+        "ms_per_board": round(1000.0 * runtime_sec / max(1, len(tested_boards)), 2),
+        "peak_vram_mb": peak_vram_mb,
         "threshold": default_tau,
         "gradcam_enabled": bool(args.gradcam),
         "gradcam_min_per_board_required": int(args.min_gradcam) if args.gradcam else 0,
