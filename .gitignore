@@ -154,9 +154,10 @@ Thumbs.db
 !ASSIGNMENT 2/checkpoints/best_instance.ckpt
 !ASSIGNMENT 2/checkpoints/run3_full_history.json
 
-# Explicitly keep Assignment-I checkpoint documentation / markers
+# Explicitly keep Assignment-I checkpoint documentation / markers & required Run 0 baseline
 !ASSIGNMENT 1/checkpoints/README.md
 !ASSIGNMENT 1/checkpoints/.gitkeep
+!ASSIGNMENT 1/checkpoints/supporting/trial_1_yolov8s_seg.pt
 
 # Keep Assignment-II planning/status documents stageable
 !ASSIGNMENT 2/plan.txt
