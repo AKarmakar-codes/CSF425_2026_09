@@ -199,7 +199,7 @@ def train_one_epoch(
 ) -> Dict[str, float]:
     model.train()
     raw_m = raw_model if raw_model is not None else model
-    totals: Dict[str, float] = {}
+    totals_t: Dict[str, torch.Tensor] = {}
     n_steps = 0
     total_loader = len(loader)
     optimizer.zero_grad(set_to_none=True)
@@ -246,7 +246,8 @@ def train_one_epoch(
                 ema.update(raw_m)
 
         for k, v in loss_dict.items():
-            totals[k] = totals.get(k, 0.0) + float(v.item())
+            vd = v.detach()
+            totals_t[k] = vd if k not in totals_t else (totals_t[k] + vd)
         n_steps += 1
 
         if is_main and ((step + 1) % print_freq == 0 or (step + 1) == total_loader):
@@ -264,6 +265,7 @@ def train_one_epoch(
         if max_steps > 0 and n_steps >= max_steps:
             break
 
+    totals = {k: float(v.item()) for k, v in totals_t.items()}
     if is_ddp and dist.is_initialized() and totals:
         keys = sorted(totals.keys())
         vec = torch.tensor([totals[k] for k in keys] + [float(n_steps)], dtype=torch.float64, device=device)
@@ -603,11 +605,15 @@ def main() -> None:
         if args.device == "cpu" or (args.device == "auto" and not torch.cuda.is_available()):
             backend = "gloo"
             device = torch.device("cpu")
+            dist.init_process_group(backend=backend)
         else:
             backend = "nccl"
             torch.cuda.set_device(local_rank)
             device = torch.device("cuda", local_rank)
-        dist.init_process_group(backend=backend)
+            try:
+                dist.init_process_group(backend=backend, device_id=device)
+            except TypeError:
+                dist.init_process_group(backend=backend)
     else:
         dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
         device = torch.device(dev_str)

@@ -110,8 +110,11 @@ class SetCriterion(nn.Module):
         total_bnd = total_bnd / norm_div
 
         enc_levels = outputs[0].get("enc_logits_levels")
-        if enc_levels is not None and self.weight_enc > 0.0:
-            loss_enc = self._loss_encoder_dense(enc_levels, targets, (H4, W4), semantic_gt)
+        if enc_levels is not None:
+            if self.weight_enc > 0.0:
+                loss_enc = self._loss_encoder_dense(enc_levels, targets, (H4, W4), semantic_gt)
+            else:
+                loss_enc = sum(lvl.sum() * 0.0 for lvl in enc_levels)
         else:
             loss_enc = torch.tensor(0.0, device=device)
 
@@ -278,7 +281,8 @@ class SetCriterion(nn.Module):
                 batch_ids.extend([b] * len(q_idx))
 
         if not all_pred:
-            zero = torch.tensor(0.0, device=device)
+            # Keep mask head and mask_features_out attached to autograd under DDP on M==0 empty batches
+            zero = pred_masks.sum() * 0.0
             return zero, zero, zero
 
         pred_cat = torch.cat(all_pred, dim=0).float()  # (M_tot, H4, W4)
