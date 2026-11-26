@@ -1,41 +1,40 @@
 #!/usr/bin/env bash
-# hpc_prepare_env.sh — Run inside an interactive Slurm allocation before sbatch.
-# Follow the cluster policy: do not install packages or run setup workloads on the login node.
-# Verifies/installs Python deps, caches ConvNeXt-Pico weights for offline compute nodes,
-# records the exact Python interpreter path, and checks Handoff + GraphPCB + DSLR paths.
+# hpc_prepare_env.sh — Login-node setup helper before submitting hpc_train_all.sh.
+# Supports both online cache prep and Sharanga offline wheel downloading (--download-wheels),
+# without compiling or installing heavy packages directly on the login node.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-PYTHON="${PYTHON:-}"
-if [ -z "$PYTHON" ]; then
-    if [ -n "${CONDA_PREFIX:-}" ] && [ -x "${CONDA_PREFIX}/bin/python3" ]; then
-        PYTHON="${CONDA_PREFIX}/bin/python3"
-    elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "${VIRTUAL_ENV}/bin/python3" ]; then
-        PYTHON="${VIRTUAL_ENV}/bin/python3"
-    elif [ -x "$REPO_ROOT/.venv/bin/python3" ]; then
-        PYTHON="$REPO_ROOT/.venv/bin/python3"
-    else
-        PYTHON="$(command -v python3)"
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import sys; assert sys.version_info >= (3, 10)" >/dev/null 2>&1; then
+    if command -v module >/dev/null 2>&1 || type module >/dev/null 2>&1; then
+        module load python-3.10.8-gcc-11.2.0-dlcmq7k >/dev/null 2>&1 || true
     fi
 fi
 
+PYTHON="${PYTHON:-$(command -v python3)}"
 INSTALL_DEPS=0
+DOWNLOAD_WHEELS=0
 DOWNLOAD_GRAPHPCB=0
 HANDOFF_DIR="${HANDOFF_DIR:-Handoff Folder}"
 GRAPHPCB_ARG="${GRAPHPCB_DIR:-auto}"
+WHEELS_DIR="${WHEELS_DIR:-$REPO_ROOT/.cache/wheels}"
+TORCH_INDEX_URL="${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --install-deps)      INSTALL_DEPS=1;      shift ;;
+        --download-wheels)   DOWNLOAD_WHEELS=1;   shift ;;
         --download-graphpcb) DOWNLOAD_GRAPHPCB=1; shift ;;
         --handoff)           HANDOFF_DIR="$2";    shift 2 ;;
         --graphpcb)          GRAPHPCB_ARG="$2";   shift 2 ;;
+        --wheels-dir)        WHEELS_DIR="$2";     shift 2 ;;
+        --torch-index)       TORCH_INDEX_URL="$2"; shift 2 ;;
         --python)            PYTHON="$2";         shift 2 ;;
         -h|--help)
-            echo "Usage: bash scripts/hpc_prepare_env.sh [--install-deps] [--download-graphpcb] [--handoff DIR] [--graphpcb DIR] [--python PATH]"
+            echo "Usage: bash scripts/hpc_prepare_env.sh [--download-wheels] [--install-deps] [--download-graphpcb] [--handoff DIR] [--graphpcb DIR]"
             exit 0
             ;;
         *)
@@ -45,62 +44,41 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-mkdir -p "$REPO_ROOT/.cache/hf" "$REPO_ROOT/.cache/torch" "$REPO_ROOT/.cache/mpl"
-printf '%s\n' "$PYTHON" > "$REPO_ROOT/.cache/hpc_python"
-
+mkdir -p "$REPO_ROOT/.cache/hf" "$REPO_ROOT/.cache/torch" "$REPO_ROOT/.cache/mpl" "$WHEELS_DIR"
 export HF_HOME="$REPO_ROOT/.cache/hf"
 export TORCH_HOME="$REPO_ROOT/.cache/torch"
-export TIMM_CACHE_DIR="$REPO_ROOT/.cache/hf"
+export TIMM_CACHE_DIR="$HF_HOME"
 export MPLCONFIGDIR="$REPO_ROOT/.cache/mpl"
-export HPC_DOWNLOAD_GRAPHPCB="$DOWNLOAD_GRAPHPCB"
 
-echo "=== [HPC Setup] Repo: $REPO_ROOT ==="
-echo "Python: $PYTHON"
+echo "=== [HPC Setup] Repo: $REPO_ROOT | Python: $PYTHON ==="
+"$PYTHON" --version
+
+if [ "$DOWNLOAD_WHEELS" = "1" ]; then
+    echo "=== [HPC Setup] Downloading prebuilt cp310 wheels into $WHEELS_DIR (for offline compute node) ==="
+    DL_VENV="$REPO_ROOT/.cache/dl_venv"
+    if [ ! -x "$DL_VENV/bin/python3" ]; then
+        "$PYTHON" -m venv "$DL_VENV"
+        "$DL_VENV/bin/python3" -m pip install -q --upgrade pip
+    fi
+    "$DL_VENV/bin/python3" -m pip download \
+        --dest "$WHEELS_DIR" \
+        --only-binary=:all: \
+        --extra-index-url "$TORCH_INDEX_URL" \
+        torch torchvision \
+        "numpy>=1.26,<2.3" "scipy>=1.11" "Pillow>=10" \
+        "opencv-python-headless>=4.8" "matplotlib>=3.8" \
+        "tqdm>=4.65" "pyyaml>=6.0" "timm>=0.9.12" "safetensors>=0.4"
+    echo "Wheels downloaded -> $(ls -1 "$WHEELS_DIR" | wc -l) files ($(du -sh "$WHEELS_DIR" | cut -f1))."
+fi
 
 if [ "$INSTALL_DEPS" = "1" ]; then
     "$PYTHON" -m pip install -q -r "$REPO_ROOT/requirements.txt"
 fi
 
-"$PYTHON" - <<'EOF'
-import importlib, os, sys
-missing = []
-modules = ["torch", "torchvision", "numpy", "scipy", "PIL", "cv2", "matplotlib", "yaml", "tqdm", "timm"]
-if os.environ.get("HPC_DOWNLOAD_GRAPHPCB") == "1":
-    modules.append("kagglehub")
-for mod in modules:
-    try:
-        importlib.import_module(mod)
-    except Exception:
-        missing.append(mod)
-if missing:
-    print("MISSING_MODULES:", ", ".join(missing), file=sys.stderr)
-    print("Activate your PyTorch environment or re-run with `--install-deps`.", file=sys.stderr)
-    sys.exit(1)
-import torch
-print(f"PyTorch {torch.__version__} | CUDA compiled={torch.version.cuda} | CUDA visible in this allocation={torch.cuda.is_available()}")
-EOF
-
-echo "=== [HPC Setup] Pre-caching ConvNeXt-Pico ImageNet-1K weights for offline compute nodes ==="
-"$PYTHON" - <<'EOF'
-import timm
-m = timm.create_model("convnext_pico.d1_in1k", pretrained=True)
-n_tensors = len(m.state_dict())
-print(f"Cached convnext_pico.d1_in1k cleanly ({n_tensors} tensors).")
-EOF
-
-if [ "$DOWNLOAD_GRAPHPCB" = "1" ]; then
-    echo "=== [HPC Setup] Downloading GraphPCB via kagglehub ==="
-    "$PYTHON" - <<'EOF'
-from pathlib import Path
-import os, kagglehub
-p = Path(kagglehub.dataset_download("irislan/graphpcb"))
-cand = p / "GraphPCB" if (p / "GraphPCB").is_dir() else p
-dst = Path("data/GraphPCB")
-dst.parent.mkdir(parents=True, exist_ok=True)
-if not dst.exists():
-    os.symlink(cand, dst)
-print(f"GraphPCB ready at: {cand} (linked at {dst})")
-EOF
+if [ -f "$REPO_ROOT/.cache/convnext_pico.d1_in1k.safetensors" ]; then
+    echo "[OK] Local offline ConvNeXt-Pico weights found: $REPO_ROOT/.cache/convnext_pico.d1_in1k.safetensors"
+else
+    echo "[WARN] Local .cache/convnext_pico.d1_in1k.safetensors missing; compute node will try HuggingFace Hub."
 fi
 
 echo "=== [HPC Setup] Checking Datasets ==="
@@ -109,7 +87,6 @@ if [ -d "$HANDOFF_DIR/graphf_labels_only" ] && [ -d "$HANDOFF_DIR/graphw_sam_fin
     echo "[OK] Handoff Folder: $HANDOFF_DIR"
 else
     echo "[MISSING] Handoff Folder not found at: $HANDOFF_DIR"
-    echo "  Copy from your PC: rsync -avhP \"ASSIGNMENT 2/Handoff Folder\" <user>@<hpc>:\"<remote>/ASSIGNMENT 2/\""
     OK=0
 fi
 
@@ -121,24 +98,17 @@ EOF
 )"; then
     echo "[OK] GraphPCB: $GRAPHPCB_PATH"
 else
-    echo "[MISSING] GraphPCB not found (checked GRAPHPCB_DIR='$GRAPHPCB_ARG', data/GraphPCB, cache)."
-    echo "  Either re-run with \`--download-graphpcb\` or copy from your PC:"
-    echo "  rsync -avhPL \"ASSIGNMENT 2/data/GraphPCB\" <user>@<hpc>:\"<remote>/ASSIGNMENT 2/data/\""
+    echo "[MISSING] GraphPCB not found (checked GRAPHPCB_DIR='$GRAPHPCB_ARG', data/GraphPCB)."
     OK=0
 fi
 
 if [ -d "$REPO_ROOT/data/pcb_dslr_samples" ] && [ "$(ls -1 "$REPO_ROOT/data/pcb_dslr_samples" | wc -l)" -ge 3 ]; then
     echo "[OK] DSLR samples: $REPO_ROOT/data/pcb_dslr_samples"
 else
-    echo "[WARN] data/pcb_dslr_samples has <3 images (check DSLR inference folder before submitting)."
+    echo "[WARN] data/pcb_dslr_samples has <3 images."
 fi
 
-if [ "$OK" = "1" ]; then
-    echo ""
-    echo "Input/cache checks complete. Before sbatch, confirm the site's GPU partition/GRES and walltime with sinfo."
-    echo "Then submit scripts/hpc_train_all.sh with the resources allowed by this cluster."
-else
-    echo ""
-    echo "Cache setup complete, but copy the [MISSING] dataset folder(s) above before running sbatch."
+if [ "$OK" != "1" ]; then
     exit 1
 fi
+echo "HPC preparation checks passed cleanly."

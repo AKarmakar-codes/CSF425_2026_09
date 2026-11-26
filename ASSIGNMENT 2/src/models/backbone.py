@@ -11,6 +11,8 @@ with ZERO dependency on `timm` or internet access.
 """
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Dict, Tuple
 
 import torch
@@ -194,14 +196,37 @@ class ConvNeXtPicoBackbone(nn.Module):
 
         src_model = None
         loaded_variant = None
-        for variant in ("convnext_pico.d1_in1k", "convnext_pico"):
-            try:
-                src_model = timm.create_model(variant, pretrained=True)
-                loaded_variant = variant
-                print(f"[Backbone] Loaded ImageNet-1K weights via timm `{variant}`.")
-                break
-            except Exception:
-                continue
+
+        local_candidates = []
+        env_w = os.environ.get("A2_PRETRAINED_CONVNEXT")
+        if env_w:
+            local_candidates.append(Path(env_w))
+        repo_base = Path(__file__).resolve().parents[2]
+        local_candidates.extend([
+            repo_base / ".cache" / "convnext_pico.d1_in1k.safetensors",
+            repo_base / "weights" / "convnext_pico_d1_in1k.safetensors",
+        ])
+        for cand in local_candidates:
+            if cand.is_file():
+                try:
+                    src_model = timm.create_model(
+                        "convnext_pico.d1_in1k", pretrained=False, checkpoint_path=str(cand)
+                    )
+                    loaded_variant = f"convnext_pico.d1_in1k (local:{cand.name})"
+                    print(f"[Backbone] Loaded ImageNet-1K weights locally from `{cand}`.")
+                    break
+                except Exception as exc:
+                    print(f"[Backbone] Warning: local `{cand}` load failed ({exc}); trying timm hub.")
+
+        if src_model is None:
+            for variant in ("convnext_pico.d1_in1k", "convnext_pico"):
+                try:
+                    src_model = timm.create_model(variant, pretrained=True)
+                    loaded_variant = variant
+                    print(f"[Backbone] Loaded ImageNet-1K weights via timm `{variant}`.")
+                    break
+                except Exception:
+                    continue
 
         if src_model is None:
             print("[Backbone] Warning: Could not download/load timm ConvNeXt-Pico weights; using random init.")
