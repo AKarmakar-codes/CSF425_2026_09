@@ -150,8 +150,6 @@ Thumbs.db
 
 # Explicitly keep required Assignment-II model artifacts and directory markers
 !ASSIGNMENT 2/checkpoints/.gitkeep
-!ASSIGNMENT 2/checkpoints/best_semantic.ckpt
-!ASSIGNMENT 2/checkpoints/best_instance.ckpt
 !ASSIGNMENT 2/checkpoints/run3_full_history.json
 
 # Explicitly keep Assignment-I checkpoint documentation / markers & required Run 0 baseline
