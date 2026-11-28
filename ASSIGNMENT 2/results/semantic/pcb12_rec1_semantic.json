@@ -1,0 +1,48 @@
+{
+  "board_id": "pcb12_rec1",
+  "image_dimensions": [
+    3280,
+    4928
+  ],
+  "counts": {
+    "R": 131035,
+    "C": 227647,
+    "U": 452248,
+    "Q": 4395,
+    "J": 639104,
+    "L": 0,
+    "RA": 3973,
+    "D": 7973,
+    "RN": 73474,
+    "TP": 77,
+    "IC": 0,
+    "P": 13527,
+    "CR": 0,
+    "M": 0,
+    "BTN": 0,
+    "FB": 0,
+    "CRA": 0,
+    "SW": 0,
+    "T": 0,
+    "F": 0,
+    "V": 0,
+    "LED": 0,
+    "S": 0,
+    "QA": 0,
+    "JP": 0
+  },
+  "foreground_fraction": 0.0961,
+  "mean_confidence": 0.6385,
+  "threshold": 0.5,
+  "class_thresholds_used": true,
+  "gradcam": {
+    "hooked_layer": "pixel_decoder.mask_features_out",
+    "score_function": "sum_{(h,w) in Omega_c*} S_c*(h, w)",
+    "class": "J",
+    "tile_xy": [
+      768,
+      1536
+    ],
+    "peak_confidence": 0.9945
+  }
+}

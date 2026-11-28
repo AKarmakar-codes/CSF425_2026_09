@@ -55,11 +55,10 @@ REPO_ROOT="$(resolve_repo_root)" || {
 }
 cd "$REPO_ROOT"
 
-# On Sharanga compute nodes, load Python 3.10 module if system python lacks pip/venv or custom env
+# Prefer native Rocky 8 Python 3.11+ (/usr/bin/python3) rather than missing Spack python modules
 if [ -f /etc/profile.d/modules.sh ]; then
     set +u
     source /etc/profile.d/modules.sh >/dev/null 2>&1 || true
-    module load python-3.10.8-gcc-11.2.0-dlcmq7k >/dev/null 2>&1 || true
     set -u
 fi
 
@@ -156,9 +155,26 @@ fi
 if [ -z "${PYTHON:-}" ] && [ -d "$WHEELS_DIR" ] && ls "$WHEELS_DIR"/*.whl >/dev/null 2>&1; then
     if [ ! -x "$VENV_DIR/bin/python3" ] || ! "$VENV_DIR/bin/python3" -c "import torch, timm, cv2, scipy, matplotlib, yaml, safetensors, PIL, tqdm" >/dev/null 2>&1; then
         echo "=== [Step 0] Creating Compute-Node Python Venv at $VENV_DIR from Cached Wheels ==="
-        BASE_PY="$(command -v python3)"
+        BASE_PY=""
+        WHEEL_TAG="$(ls "$WHEELS_DIR"/torch-*.whl 2>/dev/null | head -n 1 | grep -oE 'cp[0-9]{2,3}' | head -n 1 || true)"
+        # Prefer explicit versioned binaries (e.g. /usr/bin/python3.11) over /usr/bin/python3,
+        # because alternatives symlinks can point to different default Python versions across nodes.
+        for cand_py in /usr/bin/python3.11 python3.11 /usr/bin/python3.10 python3.10 /usr/bin/python3 "$(command -v python3)"; do
+            [ -n "$cand_py" ] || continue
+            command -v "$cand_py" >/dev/null 2>&1 || [ -x "$cand_py" ] || continue
+            CAND_TAG="$("$cand_py" -c 'import sys; print(f"cp{sys.version_info[0]}{sys.version_info[1]}")' 2>/dev/null || true)"
+            if [ -z "$WHEEL_TAG" ] || [ "$CAND_TAG" = "$WHEEL_TAG" ]; then
+                BASE_PY="$(command -v "$cand_py" 2>/dev/null || echo "$cand_py")"
+                break
+            fi
+        done
+        if [ -z "$BASE_PY" ]; then
+            echo "ERROR: No local python3 matches cached wheel ABI ($WHEEL_TAG) in $WHEELS_DIR." >&2
+            exit 2
+        fi
+        echo "Using base Python for venv: $BASE_PY ($("$BASE_PY" --version 2>&1))"
+        rm -rf "$VENV_DIR"
         "$BASE_PY" -m venv "$VENV_DIR"
-        "$VENV_DIR/bin/python3" -m pip install --no-index --find-links="$WHEELS_DIR" --upgrade pip setuptools wheel >/dev/null 2>&1 || true
         "$VENV_DIR/bin/python3" -m pip install --no-index --find-links="$WHEELS_DIR" \
             torch torchvision numpy scipy Pillow opencv-python-headless matplotlib tqdm pyyaml timm safetensors
     fi

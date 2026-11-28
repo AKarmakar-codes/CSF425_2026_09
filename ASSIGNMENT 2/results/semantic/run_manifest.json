@@ -2,31 +2,66 @@
   "task": "semantic",
   "tested_boards": [
     {
-      "board_id": "sample",
+      "board_id": "pcb10_rec1",
       "image_dimensions": [
-        701,
-        560
+        3280,
+        4928
+      ]
+    },
+    {
+      "board_id": "pcb11_rec1",
+      "image_dimensions": [
+        3280,
+        4928
+      ]
+    },
+    {
+      "board_id": "pcb12_rec1",
+      "image_dimensions": [
+        3280,
+        4928
+      ]
+    },
+    {
+      "board_id": "pcb13_rec1",
+      "image_dimensions": [
+        3280,
+        4928
+      ]
+    },
+    {
+      "board_id": "pcb1_rec1",
+      "image_dimensions": [
+        3280,
+        4928
       ]
     }
   ],
-  "model_sha256": "42f9d8daf57a83dabc8e0bfbdda7ec0b8833f422cf9f9a0209eb6f439a154eb8",
-  "params_inference": 18744410,
-  "threshold": 0.25,
+  "model_sha256": "32239ad106af2c40fd2a7c3ad1e0834b93a7d92642a256a053ed725091e1c142",
+  "params_total": 14393720,
+  "params_inference": 14393720,
+  "params_trainable": 14393720,
+  "runtime_sec": 85.854,
+  "ms_per_board": 17170.8,
+  "peak_vram_mb": 6901.3,
+  "threshold": 0.5,
   "command": [
-    "/home/agnibh/Desktop/vscode/ML/CSF425_2026_09/ASSIGNMENT 2/inference_semantic.py",
+    "/scratch/csisdl_09/CSF425_2026_09/ASSIGNMENT 2/inference_semantic.py",
     "--checkpoint",
-    "/home/agnibh/Desktop/vscode/ML/CSF425_2026_09/ASSIGNMENT 2/checkpoints/best_semantic.ckpt",
+    "checkpoints/best_semantic.ckpt",
     "--images",
-    "data/sample.png",
+    "data/pcb_dslr_samples",
     "--out",
-    "results/semantic/",
-    "--gradcam"
+    "results/semantic",
+    "--gradcam",
+    "--device",
+    "auto"
   ],
-  "device": "cpu",
-  "python": "3.11.15",
-  "torch": "2.11.0+cpu",
-  "numpy": "2.4.3",
-  "started_unix": 1794778878.2971606,
-  "finished_unix": 1794778888.565457,
+  "device": "cuda:0",
+  "python": "3.11.13",
+  "torch": "2.9.1+cu128",
+  "numpy": "2.2.6",
+  "started_unix": 1795887593.086263,
+  "finished_unix": 1795887678.940154,
   "target_labels_used": false
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# hpc_prepare_env.sh — Run in an interactive Slurm allocation for installs or backbone caching.
-# --download-wheels only downloads prebuilt cp310 wheels for an offline compute-node install.
+# hpc_prepare_env.sh — Run in an interactive Slurm allocation (or locally for --download-wheels)
+# to stage offline cp311/cu128 wheels, cache weights, or verify dataset paths.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,11 +12,19 @@ if [ -f /etc/profile.d/modules.sh ]; then
     source /etc/profile.d/modules.sh >/dev/null 2>&1 || true
     set -u
 fi
-if type module >/dev/null 2>&1; then
-    module load python-3.10.8-gcc-11.2.0-dlcmq7k >/dev/null 2>&1 || true
-fi
 
-PYTHON="${PYTHON:-$(command -v python3)}"
+if [ -z "${PYTHON:-}" ]; then
+    for cand_py in /usr/bin/python3.11 /usr/bin/python3.10 python3.11 python3.10 /usr/bin/python3 "$(command -v python3)"; do
+        [ -n "$cand_py" ] || continue
+        if [ -x "$cand_py" ] || command -v "$cand_py" >/dev/null 2>&1; then
+            if "$cand_py" -c 'import sys; raise SystemExit(0 if (3, 10) <= sys.version_info[:2] <= (3, 12) else 1)' 2>/dev/null; then
+                PYTHON="$cand_py"
+                break
+            fi
+        fi
+    done
+    PYTHON="${PYTHON:-$(command -v python3)}"
+fi
 INSTALL_DEPS=0
 DOWNLOAD_WHEELS=0
 CACHE_BACKBONE=0
@@ -24,6 +32,8 @@ HANDOFF_DIR="${HANDOFF_DIR:-Handoff Folder}"
 GRAPHPCB_ARG="${GRAPHPCB_DIR:-auto}"
 WHEELS_DIR="${WHEELS_DIR:-$REPO_ROOT/.cache/wheels}"
 TORCH_INDEX_URL="${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}"
+TORCH_SPEC="${TORCH_SPEC:-torch==2.9.1+cu128}"
+TORCHVISION_SPEC="${TORCHVISION_SPEC:-torchvision==0.24.1+cu128}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -56,13 +66,25 @@ echo "=== [HPC Setup] Repo: $REPO_ROOT | Python: $PYTHON ==="
 "$PYTHON" --version
 
 if [ "$DOWNLOAD_WHEELS" = "1" ]; then
-    echo "=== [HPC Setup] Downloading prebuilt cp310 wheels into $WHEELS_DIR (for offline compute node) ==="
-    "$PYTHON" -c "import sys; assert sys.version_info[:2] == (3, 10), f'Expected Python 3.10 for cp310 wheels, found {sys.version.split()[0]}'."
+    PY_VER_SHORT="$("$PYTHON" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"
+    PY_ABI_TAG="$("$PYTHON" -c 'import sys; print(f"cp{sys.version_info[0]}{sys.version_info[1]}")')"
+    "$PYTHON" -c 'import sys; assert (3, 10) <= sys.version_info[:2] <= (3, 12), f"Expected Python 3.10-3.12, found {sys.version.split()[0]}."'
+    echo "=== [HPC Setup] Downloading prebuilt $PY_ABI_TAG (manylinux<=2_28_x86_64 / cu128) wheels into $WHEELS_DIR ==="
     "$PYTHON" -m pip download \
         --dest "$WHEELS_DIR" \
         --only-binary=:all: \
-        --extra-index-url "$TORCH_INDEX_URL" \
-        torch torchvision \
+        --platform manylinux_2_28_x86_64 \
+        --platform manylinux_2_27_x86_64 \
+        --platform manylinux_2_24_x86_64 \
+        --platform manylinux_2_17_x86_64 \
+        --platform manylinux2014_x86_64 \
+        --platform manylinux2010_x86_64 \
+        --python-version "$PY_VER_SHORT" \
+        --implementation cp \
+        --abi "$PY_ABI_TAG" \
+        --index-url "$TORCH_INDEX_URL" \
+        --extra-index-url https://pypi.org/simple \
+        "$TORCH_SPEC" "$TORCHVISION_SPEC" \
         "numpy>=1.26,<2.3" "scipy>=1.11" "Pillow>=10" \
         "opencv-python-headless>=4.8" "matplotlib>=3.8" \
         "tqdm>=4.65" "pyyaml>=6.0" "timm>=0.9.12" "safetensors>=0.4"

@@ -2,31 +2,71 @@
   "task": "instance",
   "tested_boards": [
     {
-      "board_id": "sample",
+      "board_id": "pcb10_rec1",
       "image_dimensions": [
-        701,
-        560
+        3280,
+        4928
+      ]
+    },
+    {
+      "board_id": "pcb11_rec1",
+      "image_dimensions": [
+        3280,
+        4928
+      ]
+    },
+    {
+      "board_id": "pcb12_rec1",
+      "image_dimensions": [
+        3280,
+        4928
+      ]
+    },
+    {
+      "board_id": "pcb13_rec1",
+      "image_dimensions": [
+        3280,
+        4928
+      ]
+    },
+    {
+      "board_id": "pcb1_rec1",
+      "image_dimensions": [
+        3280,
+        4928
       ]
     }
   ],
-  "model_sha256": "f664747da996d53cc5d6a13f0325bb476d8c6971d1ac78a5390dde31c2fd17d2",
-  "params_inference": 18744410,
-  "threshold": 0.25,
+  "model_sha256": "85abe64784858d1b2eed6ebacf5a06f3ad47c09a4c09856c4d97d35886fa2551",
+  "params_total": 14393720,
+  "params_inference": 14393720,
+  "params_trainable": 14393720,
+  "runtime_sec": 193.502,
+  "ms_per_board": 38700.4,
+  "peak_vram_mb": 6945.0,
+  "threshold": 0.6,
+  "gradcam_enabled": true,
+  "gradcam_min_per_board_required": 5,
+  "gradcam_min_boards_required": 3,
+  "gradcam_boards_meeting_target": 5,
+  "gradcam_requirement_met": true,
   "command": [
-    "/home/agnibh/Desktop/vscode/ML/CSF425_2026_09/ASSIGNMENT 2/inference_instance.py",
+    "/scratch/csisdl_09/CSF425_2026_09/ASSIGNMENT 2/inference_instance.py",
     "--checkpoint",
-    "/home/agnibh/Desktop/vscode/ML/CSF425_2026_09/ASSIGNMENT 2/checkpoints/best_instance.ckpt",
+    "checkpoints/best_instance.ckpt",
     "--images",
-    "data/sample.png",
+    "data/pcb_dslr_samples",
     "--out",
-    "results/instance/",
-    "--gradcam"
+    "results/instance",
+    "--gradcam",
+    "--device",
+    "auto"
   ],
-  "device": "cpu",
-  "python": "3.11.15",
-  "torch": "2.11.0+cpu",
-  "numpy": "2.4.3",
-  "started_unix": 1794778902.8179817,
-  "finished_unix": 1794778912.635384,
+  "device": "cuda:0",
+  "python": "3.11.13",
+  "torch": "2.9.1+cu128",
+  "numpy": "2.2.6",
+  "started_unix": 1795887680.2297745,
+  "finished_unix": 1795887873.731617,
   "target_labels_used": false
 }

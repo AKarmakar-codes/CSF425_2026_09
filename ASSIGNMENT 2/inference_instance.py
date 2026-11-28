@@ -647,9 +647,9 @@ def main() -> None:
 
     t_start = time.time()
     dev_str = ("cuda:0" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    if dev_str == "cuda":
+        dev_str = "cuda:0"
     device = torch.device(dev_str)
-    if device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(device)
     ckpt_path = Path(args.checkpoint)
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
@@ -660,6 +660,9 @@ def main() -> None:
     model = build_standalone_model(cfg)
     model.load_state_dict(ckpt["state_dict"], strict=True)
     model.to(device).eval()
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+        torch.cuda.reset_peak_memory_stats(device)
 
     p_inf = sum(param.numel() for param in model.parameters())
     if p_inf > P_MAX_CEILING:

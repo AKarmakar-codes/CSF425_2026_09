@@ -1,0 +1,2587 @@
+{
+  "board_id": "pcb13_rec1",
+  "total_instances": 190,
+  "per_class_counts": {
+    "R": 71,
+    "C": 34,
+    "U": 39,
+    "Q": 1,
+    "J": 12,
+    "L": 2,
+    "RA": 1,
+    "D": 5,
+    "RN": 15,
+    "TP": 0,
+    "IC": 0,
+    "P": 8,
+    "CR": 2,
+    "M": 0,
+    "BTN": 0,
+    "FB": 0,
+    "CRA": 0,
+    "SW": 0,
+    "T": 0,
+    "F": 0,
+    "V": 0,
+    "LED": 0,
+    "S": 0,
+    "QA": 0,
+    "JP": 0
+  },
+  "per_class_mean_confidence": {
+    "R": 0.7381,
+    "C": 0.7325,
+    "U": 0.7938,
+    "Q": 0.9902,
+    "J": 0.667,
+    "L": 0.514,
+    "RA": 0.1804,
+    "D": 0.6008,
+    "RN": 0.8366,
+    "TP": 0.0,
+    "IC": 0.0,
+    "P": 0.6256,
+    "CR": 0.5169,
+    "M": 0.0,
+    "BTN": 0.0,
+    "FB": 0.0,
+    "CRA": 0.0,
+    "SW": 0.0,
+    "T": 0.0,
+    "F": 0.0,
+    "V": 0.0,
+    "LED": 0.0,
+    "S": 0.0,
+    "QA": 0.0,
+    "JP": 0.0
+  },
+  "gradcam_count": 5,
+  "gradcam_target_met": true,
+  "gradcam_warning": null,
+  "gradcam_targets": [
+    {
+      "file": "pcb13_rec1_gradcam_01.png",
+      "instance_id": 20,
+      "query_idx": 21,
+      "class_code": "U",
+      "confidence": 0.9933,
+      "target_score": 1613.7678,
+      "hooked_layer": "pixel_decoder.mask_features_out",
+      "score_function": "P_q(c*) * sum(sigmoid(M_q))"
+    },
+    {
+      "file": "pcb13_rec1_gradcam_02.png",
+      "instance_id": 45,
+      "query_idx": 0,
+      "class_code": "Q",
+      "confidence": 0.9902,
+      "target_score": 351.7472,
+      "hooked_layer": "pixel_decoder.mask_features_out",
+      "score_function": "P_q(c*) * sum(sigmoid(M_q))"
+    },
+    {
+      "file": "pcb13_rec1_gradcam_03.png",
+      "instance_id": 1,
+      "query_idx": 182,
+      "class_code": "J",
+      "confidence": 0.9866,
+      "target_score": 9362.543,
+      "hooked_layer": "pixel_decoder.mask_features_out",
+      "score_function": "P_q(c*) * sum(sigmoid(M_q))"
+    },
+    {
+      "file": "pcb13_rec1_gradcam_04.png",
+      "instance_id": 63,
+      "query_idx": 7,
+      "class_code": "RN",
+      "confidence": 0.9729,
+      "target_score": 255.9664,
+      "hooked_layer": "pixel_decoder.mask_features_out",
+      "score_function": "P_q(c*) * sum(sigmoid(M_q))"
+    },
+    {
+      "file": "pcb13_rec1_gradcam_05.png",
+      "instance_id": 124,
+      "query_idx": 0,
+      "class_code": "R",
+      "confidence": 0.962,
+      "target_score": 97.809,
+      "hooked_layer": "pixel_decoder.mask_features_out",
+      "score_function": "P_q(c*) * sum(sigmoid(M_q))"
+    }
+  ],
+  "instances": [
+    {
+      "instance_id": 1,
+      "category_id": 5,
+      "class_code": "J",
+      "score": 0.9866,
+      "bbox": [
+        3551,
+        768,
+        3908,
+        1622
+      ],
+      "area": 148012
+    },
+    {
+      "instance_id": 2,
+      "category_id": 5,
+      "class_code": "J",
+      "score": 0.5961,
+      "bbox": [
+        2357,
+        1045,
+        2840,
+        1319
+      ],
+      "area": 73439
+    },
+    {
+      "instance_id": 3,
+      "category_id": 5,
+      "class_code": "J",
+      "score": 0.8873,
+      "bbox": [
+        3732,
+        2256,
+        3916,
+        2691
+      ],
+      "area": 69975
+    },
+    {
+      "instance_id": 4,
+      "category_id": 5,
+      "class_code": "J",
+      "score": 0.4657,
+      "bbox": [
+        3164,
+        1536,
+        3602,
+        2124
+      ],
+      "area": 45326
+    },
+    {
+      "instance_id": 5,
+      "category_id": 5,
+      "class_code": "J",
+      "score": 0.7265,
+      "bbox": [
+        1586,
+        1536,
+        1792,
+        2136
+      ],
+      "area": 37818
+    },
+    {
+      "instance_id": 6,
+      "category_id": 12,
+      "class_code": "P",
+      "score": 0.4096,
+      "bbox": [
+        3840,
+        1767,
+        3912,
+        2308
+      ],
+      "area": 34739
+    },
+    {
+      "instance_id": 7,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9052,
+      "bbox": [
+        2173,
+        1258,
+        2560,
+        1715
+      ],
+      "area": 32854
+    },
+    {
+      "instance_id": 8,
+      "category_id": 12,
+      "class_code": "P",
+      "score": 0.5937,
+      "bbox": [
+        3840,
+        2256,
+        3916,
+        2659
+      ],
+      "area": 29638
+    },
+    {
+      "instance_id": 9,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.8911,
+      "bbox": [
+        1932,
+        2376,
+        2117,
+        2659
+      ],
+      "area": 29302
+    },
+    {
+      "instance_id": 10,
+      "category_id": 12,
+      "class_code": "P",
+      "score": 0.7727,
+      "bbox": [
+        1465,
+        693,
+        1792,
+        1024
+      ],
+      "area": 28529
+    },
+    {
+      "instance_id": 11,
+      "category_id": 5,
+      "class_code": "J",
+      "score": 0.7409,
+      "bbox": [
+        1586,
+        1536,
+        1930,
+        1982
+      ],
+      "area": 27952
+    },
+    {
+      "instance_id": 12,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.8685,
+      "bbox": [
+        2061,
+        2051,
+        2343,
+        2463
+      ],
+      "area": 27504
+    },
+    {
+      "instance_id": 13,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9534,
+      "bbox": [
+        3335,
+        2140,
+        3513,
+        2377
+      ],
+      "area": 27140
+    },
+    {
+      "instance_id": 14,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9627,
+      "bbox": [
+        3265,
+        1341,
+        3506,
+        1569
+      ],
+      "area": 26838
+    },
+    {
+      "instance_id": 15,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9882,
+      "bbox": [
+        1621,
+        1351,
+        1792,
+        1762
+      ],
+      "area": 26499
+    },
+    {
+      "instance_id": 16,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9749,
+      "bbox": [
+        1876,
+        1861,
+        2272,
+        2359
+      ],
+      "area": 26300
+    },
+    {
+      "instance_id": 17,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9591,
+      "bbox": [
+        1630,
+        1578,
+        2207,
+        2315
+      ],
+      "area": 26223
+    },
+    {
+      "instance_id": 18,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9225,
+      "bbox": [
+        2364,
+        2144,
+        2639,
+        2311
+      ],
+      "area": 26187
+    },
+    {
+      "instance_id": 19,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.628,
+      "bbox": [
+        1871,
+        1349,
+        2129,
+        1516
+      ],
+      "area": 25872
+    },
+    {
+      "instance_id": 20,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9933,
+      "bbox": [
+        2638,
+        2256,
+        2864,
+        2604
+      ],
+      "area": 25870
+    },
+    {
+      "instance_id": 21,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9556,
+      "bbox": [
+        2603,
+        1344,
+        2771,
+        1512
+      ],
+      "area": 25773
+    },
+    {
+      "instance_id": 22,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.969,
+      "bbox": [
+        2381,
+        2142,
+        2776,
+        2309
+      ],
+      "area": 25748
+    },
+    {
+      "instance_id": 23,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.955,
+      "bbox": [
+        3090,
+        1344,
+        3260,
+        1506
+      ],
+      "area": 25567
+    },
+    {
+      "instance_id": 24,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.8144,
+      "bbox": [
+        2177,
+        1359,
+        2547,
+        1717
+      ],
+      "area": 25512
+    },
+    {
+      "instance_id": 25,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9843,
+      "bbox": [
+        3097,
+        2143,
+        3267,
+        2307
+      ],
+      "area": 25425
+    },
+    {
+      "instance_id": 26,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.99,
+      "bbox": [
+        2329,
+        2437,
+        2512,
+        2605
+      ],
+      "area": 25069
+    },
+    {
+      "instance_id": 27,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.961,
+      "bbox": [
+        2117,
+        1349,
+        2282,
+        1515
+      ],
+      "area": 24442
+    },
+    {
+      "instance_id": 28,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.7617,
+      "bbox": [
+        2733,
+        1345,
+        3012,
+        1713
+      ],
+      "area": 24293
+    },
+    {
+      "instance_id": 29,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.8363,
+      "bbox": [
+        3213,
+        1545,
+        3529,
+        1712
+      ],
+      "area": 20621
+    },
+    {
+      "instance_id": 30,
+      "category_id": 12,
+      "class_code": "P",
+      "score": 0.6921,
+      "bbox": [
+        3840,
+        712,
+        3904,
+        1024
+      ],
+      "area": 19764
+    },
+    {
+      "instance_id": 31,
+      "category_id": 5,
+      "class_code": "J",
+      "score": 0.5057,
+      "bbox": [
+        1536,
+        703,
+        2149,
+        1024
+      ],
+      "area": 18227
+    },
+    {
+      "instance_id": 32,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9078,
+      "bbox": [
+        1933,
+        2256,
+        2232,
+        2594
+      ],
+      "area": 17605
+    },
+    {
+      "instance_id": 33,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.7271,
+      "bbox": [
+        1721,
+        1611,
+        2258,
+        1720
+      ],
+      "area": 17188
+    },
+    {
+      "instance_id": 34,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.8053,
+      "bbox": [
+        1702,
+        1537,
+        1792,
+        1720
+      ],
+      "area": 15334
+    },
+    {
+      "instance_id": 35,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.8299,
+      "bbox": [
+        1932,
+        1625,
+        2338,
+        1833
+      ],
+      "area": 15165
+    },
+    {
+      "instance_id": 36,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.7424,
+      "bbox": [
+        1700,
+        768,
+        1792,
+        919
+      ],
+      "area": 13611
+    },
+    {
+      "instance_id": 37,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.7525,
+      "bbox": [
+        1824,
+        2300,
+        1943,
+        2459
+      ],
+      "area": 11456
+    },
+    {
+      "instance_id": 38,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9704,
+      "bbox": [
+        3480,
+        2373,
+        3596,
+        2468
+      ],
+      "area": 10140
+    },
+    {
+      "instance_id": 39,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.8376,
+      "bbox": [
+        3481,
+        2518,
+        3596,
+        2611
+      ],
+      "area": 9565
+    },
+    {
+      "instance_id": 40,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9536,
+      "bbox": [
+        2849,
+        2256,
+        3265,
+        2307
+      ],
+      "area": 7977
+    },
+    {
+      "instance_id": 41,
+      "category_id": 12,
+      "class_code": "P",
+      "score": 0.9495,
+      "bbox": [
+        3904,
+        1536,
+        3916,
+        2560
+      ],
+      "area": 6840
+    },
+    {
+      "instance_id": 42,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.4334,
+      "bbox": [
+        2192,
+        2540,
+        2298,
+        2609
+      ],
+      "area": 6404
+    },
+    {
+      "instance_id": 43,
+      "category_id": 5,
+      "class_code": "J",
+      "score": 0.5626,
+      "bbox": [
+        2304,
+        1536,
+        3328,
+        2503
+      ],
+      "area": 6054
+    },
+    {
+      "instance_id": 44,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.7567,
+      "bbox": [
+        3210,
+        2357,
+        3421,
+        2482
+      ],
+      "area": 6011
+    },
+    {
+      "instance_id": 45,
+      "category_id": 4,
+      "class_code": "Q",
+      "score": 0.9902,
+      "bbox": [
+        3529,
+        881,
+        3633,
+        964
+      ],
+      "area": 5656
+    },
+    {
+      "instance_id": 46,
+      "category_id": 5,
+      "class_code": "J",
+      "score": 0.9689,
+      "bbox": [
+        3722,
+        1749,
+        3907,
+        1792
+      ],
+      "area": 5650
+    },
+    {
+      "instance_id": 47,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.7763,
+      "bbox": [
+        2449,
+        968,
+        3139,
+        1757
+      ],
+      "area": 5600
+    },
+    {
+      "instance_id": 48,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.7064,
+      "bbox": [
+        2399,
+        1872,
+        2889,
+        2454
+      ],
+      "area": 5490
+    },
+    {
+      "instance_id": 49,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.9326,
+      "bbox": [
+        2945,
+        2483,
+        3037,
+        2547
+      ],
+      "area": 5239
+    },
+    {
+      "instance_id": 50,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.8115,
+      "bbox": [
+        2889,
+        1751,
+        3143,
+        1828
+      ],
+      "area": 5221
+    },
+    {
+      "instance_id": 51,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.861,
+      "bbox": [
+        3204,
+        2454,
+        3287,
+        2528
+      ],
+      "area": 5179
+    },
+    {
+      "instance_id": 52,
+      "category_id": 5,
+      "class_code": "J",
+      "score": 0.639,
+      "bbox": [
+        1595,
+        2581,
+        1673,
+        2692
+      ],
+      "area": 5095
+    },
+    {
+      "instance_id": 53,
+      "category_id": 6,
+      "class_code": "L",
+      "score": 0.4373,
+      "bbox": [
+        3270,
+        2131,
+        3656,
+        2471
+      ],
+      "area": 4913
+    },
+    {
+      "instance_id": 54,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.8294,
+      "bbox": [
+        2097,
+        972,
+        2185,
+        1035
+      ],
+      "area": 4802
+    },
+    {
+      "instance_id": 55,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.816,
+      "bbox": [
+        3106,
+        2363,
+        3188,
+        2428
+      ],
+      "area": 4780
+    },
+    {
+      "instance_id": 56,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.9228,
+      "bbox": [
+        2937,
+        2572,
+        3026,
+        2632
+      ],
+      "area": 4760
+    },
+    {
+      "instance_id": 57,
+      "category_id": 13,
+      "class_code": "CR",
+      "score": 0.4219,
+      "bbox": [
+        3624,
+        2347,
+        3716,
+        2522
+      ],
+      "area": 4700
+    },
+    {
+      "instance_id": 58,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.3912,
+      "bbox": [
+        3205,
+        1652,
+        3526,
+        1748
+      ],
+      "area": 4540
+    },
+    {
+      "instance_id": 59,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.8223,
+      "bbox": [
+        3336,
+        2538,
+        3416,
+        2603
+      ],
+      "area": 4400
+    },
+    {
+      "instance_id": 60,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.7948,
+      "bbox": [
+        1770,
+        976,
+        1855,
+        1039
+      ],
+      "area": 4376
+    },
+    {
+      "instance_id": 61,
+      "category_id": 13,
+      "class_code": "CR",
+      "score": 0.6119,
+      "bbox": [
+        3640,
+        2350,
+        3723,
+        2525
+      ],
+      "area": 4224
+    },
+    {
+      "instance_id": 62,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.7216,
+      "bbox": [
+        1776,
+        1780,
+        1856,
+        1840
+      ],
+      "area": 4169
+    },
+    {
+      "instance_id": 63,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.9729,
+      "bbox": [
+        2943,
+        2368,
+        3023,
+        2431
+      ],
+      "area": 4152
+    },
+    {
+      "instance_id": 64,
+      "category_id": 8,
+      "class_code": "D",
+      "score": 0.649,
+      "bbox": [
+        3639,
+        2200,
+        3723,
+        2257
+      ],
+      "area": 4108
+    },
+    {
+      "instance_id": 65,
+      "category_id": 12,
+      "class_code": "P",
+      "score": 0.346,
+      "bbox": [
+        3840,
+        1536,
+        3907,
+        1599
+      ],
+      "area": 4107
+    },
+    {
+      "instance_id": 66,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.9421,
+      "bbox": [
+        3415,
+        1772,
+        3489,
+        1833
+      ],
+      "area": 4015
+    },
+    {
+      "instance_id": 67,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.8487,
+      "bbox": [
+        2098,
+        972,
+        2184,
+        1024
+      ],
+      "area": 3987
+    },
+    {
+      "instance_id": 68,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.8761,
+      "bbox": [
+        3234,
+        972,
+        3308,
+        1031
+      ],
+      "area": 3984
+    },
+    {
+      "instance_id": 69,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.4615,
+      "bbox": [
+        3109,
+        2537,
+        3188,
+        2599
+      ],
+      "area": 3967
+    },
+    {
+      "instance_id": 70,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.8764,
+      "bbox": [
+        3409,
+        973,
+        3484,
+        1032
+      ],
+      "area": 3941
+    },
+    {
+      "instance_id": 71,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.7883,
+      "bbox": [
+        2511,
+        1777,
+        2590,
+        1835
+      ],
+      "area": 3933
+    },
+    {
+      "instance_id": 72,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.6881,
+      "bbox": [
+        2100,
+        1776,
+        2357,
+        2033
+      ],
+      "area": 3900
+    },
+    {
+      "instance_id": 73,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.716,
+      "bbox": [
+        2005,
+        976,
+        2549,
+        1038
+      ],
+      "area": 3891
+    },
+    {
+      "instance_id": 74,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.8678,
+      "bbox": [
+        2748,
+        1776,
+        2827,
+        1832
+      ],
+      "area": 3880
+    },
+    {
+      "instance_id": 75,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.7931,
+      "bbox": [
+        2742,
+        973,
+        2816,
+        1032
+      ],
+      "area": 3866
+    },
+    {
+      "instance_id": 76,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.7489,
+      "bbox": [
+        2959,
+        973,
+        3033,
+        1031
+      ],
+      "area": 3843
+    },
+    {
+      "instance_id": 77,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.5976,
+      "bbox": [
+        3636,
+        2072,
+        3724,
+        2120
+      ],
+      "area": 3824
+    },
+    {
+      "instance_id": 78,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.6484,
+      "bbox": [
+        2504,
+        976,
+        2581,
+        1036
+      ],
+      "area": 3812
+    },
+    {
+      "instance_id": 79,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.8266,
+      "bbox": [
+        2241,
+        976,
+        2352,
+        1036
+      ],
+      "area": 3810
+    },
+    {
+      "instance_id": 80,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.8126,
+      "bbox": [
+        3241,
+        1536,
+        3511,
+        1832
+      ],
+      "area": 3798
+    },
+    {
+      "instance_id": 81,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.618,
+      "bbox": [
+        2967,
+        1773,
+        3037,
+        1832
+      ],
+      "area": 3720
+    },
+    {
+      "instance_id": 82,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.316,
+      "bbox": [
+        3072,
+        1549,
+        3099,
+        1792
+      ],
+      "area": 3691
+    },
+    {
+      "instance_id": 83,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.6509,
+      "bbox": [
+        2012,
+        1780,
+        2086,
+        1840
+      ],
+      "area": 3648
+    },
+    {
+      "instance_id": 84,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.7324,
+      "bbox": [
+        3072,
+        967,
+        3139,
+        1024
+      ],
+      "area": 3643
+    },
+    {
+      "instance_id": 85,
+      "category_id": 8,
+      "class_code": "D",
+      "score": 0.7633,
+      "bbox": [
+        3101,
+        1692,
+        3262,
+        2384
+      ],
+      "area": 3596
+    },
+    {
+      "instance_id": 86,
+      "category_id": 8,
+      "class_code": "D",
+      "score": 0.499,
+      "bbox": [
+        3585,
+        800,
+        3648,
+        869
+      ],
+      "area": 3384
+    },
+    {
+      "instance_id": 87,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.4862,
+      "bbox": [
+        3503,
+        955,
+        3566,
+        1016
+      ],
+      "area": 3295
+    },
+    {
+      "instance_id": 88,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.3628,
+      "bbox": [
+        3564,
+        2200,
+        3624,
+        2267
+      ],
+      "area": 3271
+    },
+    {
+      "instance_id": 89,
+      "category_id": 8,
+      "class_code": "D",
+      "score": 0.4936,
+      "bbox": [
+        3564,
+        2200,
+        3624,
+        2268
+      ],
+      "area": 3249
+    },
+    {
+      "instance_id": 90,
+      "category_id": 5,
+      "class_code": "J",
+      "score": 0.4695,
+      "bbox": [
+        3072,
+        1536,
+        3899,
+        2250
+      ],
+      "area": 2950
+    },
+    {
+      "instance_id": 91,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.4671,
+      "bbox": [
+        1792,
+        1102,
+        2159,
+        1762
+      ],
+      "area": 2937
+    },
+    {
+      "instance_id": 92,
+      "category_id": 12,
+      "class_code": "P",
+      "score": 0.8894,
+      "bbox": [
+        3904,
+        865,
+        3910,
+        1788
+      ],
+      "area": 2769
+    },
+    {
+      "instance_id": 93,
+      "category_id": 6,
+      "class_code": "L",
+      "score": 0.5906,
+      "bbox": [
+        2861,
+        1771,
+        2938,
+        2478
+      ],
+      "area": 2655
+    },
+    {
+      "instance_id": 94,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.4071,
+      "bbox": [
+        2503,
+        976,
+        2560,
+        1024
+      ],
+      "area": 2565
+    },
+    {
+      "instance_id": 95,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.4839,
+      "bbox": [
+        2504,
+        1647,
+        2560,
+        1710
+      ],
+      "area": 2355
+    },
+    {
+      "instance_id": 96,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.7243,
+      "bbox": [
+        2889,
+        1773,
+        3274,
+        2472
+      ],
+      "area": 2235
+    },
+    {
+      "instance_id": 97,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.5291,
+      "bbox": [
+        2535,
+        1076,
+        3127,
+        1755
+      ],
+      "area": 2231
+    },
+    {
+      "instance_id": 98,
+      "category_id": 5,
+      "class_code": "J",
+      "score": 0.4547,
+      "bbox": [
+        3072,
+        768,
+        3120,
+        946
+      ],
+      "area": 2221
+    },
+    {
+      "instance_id": 99,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.6212,
+      "bbox": [
+        2304,
+        928,
+        2344,
+        1021
+      ],
+      "area": 2136
+    },
+    {
+      "instance_id": 100,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.6465,
+      "bbox": [
+        2620,
+        1733,
+        2738,
+        1969
+      ],
+      "area": 2070
+    },
+    {
+      "instance_id": 101,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.5876,
+      "bbox": [
+        3151,
+        1727,
+        3278,
+        2398
+      ],
+      "area": 2065
+    },
+    {
+      "instance_id": 102,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.446,
+      "bbox": [
+        3103,
+        1094,
+        3135,
+        1173
+      ],
+      "area": 2033
+    },
+    {
+      "instance_id": 103,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.7691,
+      "bbox": [
+        2131,
+        1894,
+        2164,
+        1972
+      ],
+      "area": 2010
+    },
+    {
+      "instance_id": 104,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.741,
+      "bbox": [
+        2658,
+        972,
+        2904,
+        1030
+      ],
+      "area": 1999
+    },
+    {
+      "instance_id": 105,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.7575,
+      "bbox": [
+        2373,
+        1090,
+        2403,
+        1179
+      ],
+      "area": 1976
+    },
+    {
+      "instance_id": 106,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.672,
+      "bbox": [
+        1720,
+        975,
+        1754,
+        1037
+      ],
+      "area": 1772
+    },
+    {
+      "instance_id": 107,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.9443,
+      "bbox": [
+        3408,
+        923,
+        3473,
+        956
+      ],
+      "area": 1769
+    },
+    {
+      "instance_id": 108,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.7734,
+      "bbox": [
+        2510,
+        972,
+        3215,
+        1704
+      ],
+      "area": 1763
+    },
+    {
+      "instance_id": 109,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8039,
+      "bbox": [
+        2015,
+        932,
+        2079,
+        964
+      ],
+      "area": 1720
+    },
+    {
+      "instance_id": 110,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8608,
+      "bbox": [
+        3426,
+        742,
+        3686,
+        906
+      ],
+      "area": 1703
+    },
+    {
+      "instance_id": 111,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.7483,
+      "bbox": [
+        1884,
+        1102,
+        1916,
+        1167
+      ],
+      "area": 1680
+    },
+    {
+      "instance_id": 112,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8249,
+      "bbox": [
+        3327,
+        1767,
+        3358,
+        1829
+      ],
+      "area": 1676
+    },
+    {
+      "instance_id": 113,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8705,
+      "bbox": [
+        3214,
+        924,
+        3273,
+        958
+      ],
+      "area": 1672
+    },
+    {
+      "instance_id": 114,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.3423,
+      "bbox": [
+        1717,
+        1710,
+        1792,
+        1767
+      ],
+      "area": 1664
+    },
+    {
+      "instance_id": 115,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.9487,
+      "bbox": [
+        3415,
+        1724,
+        3476,
+        1756
+      ],
+      "area": 1661
+    },
+    {
+      "instance_id": 116,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8348,
+      "bbox": [
+        1785,
+        932,
+        1847,
+        964
+      ],
+      "area": 1661
+    },
+    {
+      "instance_id": 117,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.7562,
+      "bbox": [
+        1712,
+        933,
+        1774,
+        964
+      ],
+      "area": 1654
+    },
+    {
+      "instance_id": 118,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.8635,
+      "bbox": [
+        3072,
+        1765,
+        3143,
+        1792
+      ],
+      "area": 1653
+    },
+    {
+      "instance_id": 119,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8497,
+      "bbox": [
+        2719,
+        927,
+        2778,
+        960
+      ],
+      "area": 1650
+    },
+    {
+      "instance_id": 120,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.7734,
+      "bbox": [
+        3158,
+        2539,
+        3415,
+        2560
+      ],
+      "area": 1615
+    },
+    {
+      "instance_id": 121,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.5933,
+      "bbox": [
+        1789,
+        1165,
+        2152,
+        1764
+      ],
+      "area": 1613
+    },
+    {
+      "instance_id": 122,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.7414,
+      "bbox": [
+        2023,
+        1732,
+        2083,
+        1764
+      ],
+      "area": 1592
+    },
+    {
+      "instance_id": 123,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8127,
+      "bbox": [
+        2951,
+        926,
+        3008,
+        960
+      ],
+      "area": 1585
+    },
+    {
+      "instance_id": 124,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.962,
+      "bbox": [
+        1684,
+        977,
+        1716,
+        1037
+      ],
+      "area": 1584
+    },
+    {
+      "instance_id": 125,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8354,
+      "bbox": [
+        1944,
+        932,
+        2006,
+        964
+      ],
+      "area": 1581
+    },
+    {
+      "instance_id": 126,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8528,
+      "bbox": [
+        3360,
+        971,
+        3393,
+        1024
+      ],
+      "area": 1549
+    },
+    {
+      "instance_id": 127,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.7092,
+      "bbox": [
+        2240,
+        1731,
+        2329,
+        1783
+      ],
+      "area": 1547
+    },
+    {
+      "instance_id": 128,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.8334,
+      "bbox": [
+        1924,
+        1707,
+        2232,
+        1831
+      ],
+      "area": 1529
+    },
+    {
+      "instance_id": 129,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.4809,
+      "bbox": [
+        1725,
+        1776,
+        1755,
+        1835
+      ],
+      "area": 1525
+    },
+    {
+      "instance_id": 130,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8825,
+      "bbox": [
+        3149,
+        971,
+        3179,
+        1031
+      ],
+      "area": 1524
+    },
+    {
+      "instance_id": 131,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.6582,
+      "bbox": [
+        1988,
+        976,
+        2486,
+        1746
+      ],
+      "area": 1514
+    },
+    {
+      "instance_id": 132,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.7976,
+      "bbox": [
+        2660,
+        1772,
+        2689,
+        1831
+      ],
+      "area": 1509
+    },
+    {
+      "instance_id": 133,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8734,
+      "bbox": [
+        3323,
+        970,
+        3351,
+        1031
+      ],
+      "area": 1497
+    },
+    {
+      "instance_id": 134,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8856,
+      "bbox": [
+        3340,
+        927,
+        3399,
+        955
+      ],
+      "area": 1497
+    },
+    {
+      "instance_id": 135,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.615,
+      "bbox": [
+        2644,
+        929,
+        2704,
+        960
+      ],
+      "area": 1484
+    },
+    {
+      "instance_id": 136,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8467,
+      "bbox": [
+        2424,
+        1774,
+        2453,
+        1832
+      ],
+      "area": 1463
+    },
+    {
+      "instance_id": 137,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.945,
+      "bbox": [
+        1689,
+        1776,
+        1718,
+        1837
+      ],
+      "area": 1460
+    },
+    {
+      "instance_id": 138,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.6124,
+      "bbox": [
+        2723,
+        1728,
+        2781,
+        1759
+      ],
+      "area": 1452
+    },
+    {
+      "instance_id": 139,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8766,
+      "bbox": [
+        3192,
+        1771,
+        3220,
+        1829
+      ],
+      "area": 1446
+    },
+    {
+      "instance_id": 140,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.7779,
+      "bbox": [
+        3142,
+        928,
+        3199,
+        985
+      ],
+      "area": 1444
+    },
+    {
+      "instance_id": 141,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.5849,
+      "bbox": [
+        2416,
+        1732,
+        2475,
+        1785
+      ],
+      "area": 1444
+    },
+    {
+      "instance_id": 142,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.5973,
+      "bbox": [
+        1926,
+        1710,
+        2060,
+        1820
+      ],
+      "area": 1443
+    },
+    {
+      "instance_id": 143,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.9509,
+      "bbox": [
+        2697,
+        1772,
+        2724,
+        1832
+      ],
+      "area": 1434
+    },
+    {
+      "instance_id": 144,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.5919,
+      "bbox": [
+        2879,
+        929,
+        2935,
+        959
+      ],
+      "area": 1431
+    },
+    {
+      "instance_id": 145,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8751,
+      "bbox": [
+        2490,
+        1730,
+        2546,
+        1760
+      ],
+      "area": 1423
+    },
+    {
+      "instance_id": 146,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8228,
+      "bbox": [
+        2199,
+        1775,
+        2228,
+        1832
+      ],
+      "area": 1413
+    },
+    {
+      "instance_id": 147,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.4501,
+      "bbox": [
+        2651,
+        1729,
+        2708,
+        1759
+      ],
+      "area": 1409
+    },
+    {
+      "instance_id": 148,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.7684,
+      "bbox": [
+        2197,
+        1733,
+        2255,
+        1761
+      ],
+      "area": 1404
+    },
+    {
+      "instance_id": 149,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.7309,
+      "bbox": [
+        2484,
+        931,
+        2541,
+        960
+      ],
+      "area": 1400
+    },
+    {
+      "instance_id": 150,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.6899,
+      "bbox": [
+        1961,
+        1775,
+        1989,
+        1833
+      ],
+      "area": 1397
+    },
+    {
+      "instance_id": 151,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.6069,
+      "bbox": [
+        2270,
+        929,
+        2321,
+        961
+      ],
+      "area": 1397
+    },
+    {
+      "instance_id": 152,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.4388,
+      "bbox": [
+        2881,
+        1728,
+        2939,
+        1757
+      ],
+      "area": 1384
+    },
+    {
+      "instance_id": 153,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.9029,
+      "bbox": [
+        3353,
+        1768,
+        3394,
+        1937
+      ],
+      "area": 1367
+    },
+    {
+      "instance_id": 154,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.5333,
+      "bbox": [
+        2414,
+        933,
+        2469,
+        989
+      ],
+      "area": 1357
+    },
+    {
+      "instance_id": 155,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.9128,
+      "bbox": [
+        2957,
+        1727,
+        3011,
+        1756
+      ],
+      "area": 1350
+    },
+    {
+      "instance_id": 156,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.4881,
+      "bbox": [
+        2232,
+        976,
+        2259,
+        1033
+      ],
+      "area": 1348
+    },
+    {
+      "instance_id": 157,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8002,
+      "bbox": [
+        3148,
+        1728,
+        3204,
+        1755
+      ],
+      "area": 1342
+    },
+    {
+      "instance_id": 158,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.9213,
+      "bbox": [
+        2880,
+        1771,
+        2907,
+        1826
+      ],
+      "area": 1330
+    },
+    {
+      "instance_id": 159,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.6442,
+      "bbox": [
+        2194,
+        933,
+        2253,
+        959
+      ],
+      "area": 1311
+    },
+    {
+      "instance_id": 160,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.4667,
+      "bbox": [
+        2421,
+        976,
+        2447,
+        1031
+      ],
+      "area": 1305
+    },
+    {
+      "instance_id": 161,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.889,
+      "bbox": [
+        2656,
+        973,
+        2684,
+        1024
+      ],
+      "area": 1292
+    },
+    {
+      "instance_id": 162,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.7998,
+      "bbox": [
+        3249,
+        1653,
+        3328,
+        1792
+      ],
+      "area": 1283
+    },
+    {
+      "instance_id": 163,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.8788,
+      "bbox": [
+        2889,
+        2489,
+        2935,
+        2522
+      ],
+      "area": 1267
+    },
+    {
+      "instance_id": 164,
+      "category_id": 9,
+      "class_code": "RN",
+      "score": 0.8183,
+      "bbox": [
+        2656,
+        974,
+        2684,
+        1025
+      ],
+      "area": 1253
+    },
+    {
+      "instance_id": 165,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.7014,
+      "bbox": [
+        2194,
+        976,
+        2224,
+        1024
+      ],
+      "area": 1250
+    },
+    {
+      "instance_id": 166,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8771,
+      "bbox": [
+        1956,
+        976,
+        1986,
+        1024
+      ],
+      "area": 1247
+    },
+    {
+      "instance_id": 167,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.9479,
+      "bbox": [
+        2694,
+        972,
+        2722,
+        1024
+      ],
+      "area": 1231
+    },
+    {
+      "instance_id": 168,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8924,
+      "bbox": [
+        3154,
+        1772,
+        3183,
+        1824
+      ],
+      "area": 1224
+    },
+    {
+      "instance_id": 169,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.745,
+      "bbox": [
+        2911,
+        973,
+        2940,
+        1020
+      ],
+      "area": 1206
+    },
+    {
+      "instance_id": 170,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8617,
+      "bbox": [
+        1920,
+        976,
+        1947,
+        1024
+      ],
+      "area": 1154
+    },
+    {
+      "instance_id": 171,
+      "category_id": 8,
+      "class_code": "D",
+      "score": 0.5989,
+      "bbox": [
+        2661,
+        1770,
+        2949,
+        1792
+      ],
+      "area": 1150
+    },
+    {
+      "instance_id": 172,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.6228,
+      "bbox": [
+        3358,
+        1957,
+        3717,
+        2003
+      ],
+      "area": 1114
+    },
+    {
+      "instance_id": 173,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.8222,
+      "bbox": [
+        2917,
+        1774,
+        2943,
+        1827
+      ],
+      "area": 1029
+    },
+    {
+      "instance_id": 174,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.9523,
+      "bbox": [
+        3621,
+        1911,
+        3665,
+        1936
+      ],
+      "area": 971
+    },
+    {
+      "instance_id": 175,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.6332,
+      "bbox": [
+        1950,
+        2380,
+        2052,
+        2428
+      ],
+      "area": 903
+    },
+    {
+      "instance_id": 176,
+      "category_id": 3,
+      "class_code": "U",
+      "score": 0.9026,
+      "bbox": [
+        1713,
+        1738,
+        1792,
+        1792
+      ],
+      "area": 888
+    },
+    {
+      "instance_id": 177,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.8243,
+      "bbox": [
+        2600,
+        2368,
+        2623,
+        2409
+      ],
+      "area": 848
+    },
+    {
+      "instance_id": 178,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.5505,
+      "bbox": [
+        3057,
+        2528,
+        3097,
+        2552
+      ],
+      "area": 836
+    },
+    {
+      "instance_id": 179,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.7829,
+      "bbox": [
+        2922,
+        2436,
+        2944,
+        2479
+      ],
+      "area": 827
+    },
+    {
+      "instance_id": 180,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.5089,
+      "bbox": [
+        3601,
+        2591,
+        3644,
+        2612
+      ],
+      "area": 827
+    },
+    {
+      "instance_id": 181,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.5406,
+      "bbox": [
+        2376,
+        2629,
+        2415,
+        2652
+      ],
+      "area": 810
+    },
+    {
+      "instance_id": 182,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.6994,
+      "bbox": [
+        1949,
+        2376,
+        1993,
+        2400
+      ],
+      "area": 802
+    },
+    {
+      "instance_id": 183,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.6479,
+      "bbox": [
+        2619,
+        2625,
+        2659,
+        2645
+      ],
+      "area": 724
+    },
+    {
+      "instance_id": 184,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.7746,
+      "bbox": [
+        3275,
+        2372,
+        3308,
+        2396
+      ],
+      "area": 707
+    },
+    {
+      "instance_id": 185,
+      "category_id": 12,
+      "class_code": "P",
+      "score": 0.3517,
+      "bbox": [
+        3904,
+        771,
+        3909,
+        971
+      ],
+      "area": 698
+    },
+    {
+      "instance_id": 186,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.7709,
+      "bbox": [
+        3033,
+        2388,
+        3051,
+        2427
+      ],
+      "area": 636
+    },
+    {
+      "instance_id": 187,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.5188,
+      "bbox": [
+        3309,
+        1548,
+        3328,
+        1792
+      ],
+      "area": 624
+    },
+    {
+      "instance_id": 188,
+      "category_id": 2,
+      "class_code": "C",
+      "score": 0.5737,
+      "bbox": [
+        2008,
+        2468,
+        2044,
+        2487
+      ],
+      "area": 588
+    },
+    {
+      "instance_id": 189,
+      "category_id": 1,
+      "class_code": "R",
+      "score": 0.855,
+      "bbox": [
+        3677,
+        1915,
+        3707,
+        1985
+      ],
+      "area": 570
+    },
+    {
+      "instance_id": 190,
+      "category_id": 7,
+      "class_code": "RA",
+      "score": 0.1804,
+      "bbox": [
+        3904,
+        1539,
+        3906,
+        1543
+      ],
+      "area": 8
+    }
+  ],
+  "threshold": 0.6,
+  "class_thresholds_used": true
+}

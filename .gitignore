@@ -152,6 +152,10 @@ Thumbs.db
 !ASSIGNMENT 2/checkpoints/.gitkeep
 !ASSIGNMENT 2/checkpoints/run3_full_history.json
 
+# Large high-res DSLR inference PNGs (exceed practical Git push size; share via recovery zip)
+ASSIGNMENT 2/results/semantic/*.png
+ASSIGNMENT 2/results/instance/*.png
+
 # Explicitly keep Assignment-I checkpoint documentation / markers & required Run 0 baseline
 !ASSIGNMENT 1/checkpoints/README.md
 !ASSIGNMENT 1/checkpoints/.gitkeep
