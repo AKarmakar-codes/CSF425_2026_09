@@ -14,7 +14,7 @@
 - **Zero-Shot DSLR Inference (`5` × `4928×3280` boards in `results/{semantic,instance}/`):**
   - Semantic foreground: `5.2%–9.9%` (`mean_conf = 0.639–0.745`, `0` absent-class hallucinations on val)
   - Instance counts: `pcb1_rec1: 915`, `pcb10_rec1: 501`, `pcb11_rec1: 358`, `pcb12_rec1: 344`, `pcb13_rec1: 190` (+ 5 Grad-CAMs/board)
-- **vs. Assignment I Baseline:** `run3_full` uses **47% fewer params** (`14.39M` vs. Asgt-1 winner `yolov8m_640_aug` `27.25M`, which fails A2's `23.6M` cap) while adding semantic segmentation (`F1=0.3524`); its source-val instance score (`F1=0.7028`, `AP50=0.2623`, `mAP50:95=0.1765` on Graph-F+W) tops Asgt-1's compliant `tiny_640` val mAP (`0.1613`) and Asgt-1 `yolov8m` held-out test (`F1=0.4409`, `AP50=0.1994`, `mAP=0.1366` on Graph-F only; Asgt-1 `yolov8m` val was `F1=0.7919`, `AP50=0.3450` on Graph-F only).
+
 
 ---
 
