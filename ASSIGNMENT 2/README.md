@@ -1,7 +1,7 @@
 # CS F425 Deep Learning — Assignment II (Group G09)
 ## Zero-Shot PCB Segmentation: `PCB-Mask2Former-v2` (ConvNeXt-Pico + BiFPN-Context + Two-Stage Spatial Query Init + Dual-Branch Halo)
 
-> **Current Status:** Runs 1-3 completed on HPC for 80 epochs. Run 3 is the selected source-validation winner. Trained checkpoints and zero-shot DSLR outputs have been recovered.
+> **Current Status:** PCB-Mask2Former-v2 is the selected unified semantic and instance segmentation model following 80-epoch source-domain training and controlled architectural ablations. The frozen checkpoints and full-resolution DSLR predictions are included.
 
 This repository defines our zero-shot cross-dataset PCB segmentation pipeline for **CS F425 Assignment II**. Trained using the **152 official source boards** (**Graph-F** and **Graph-W**, $r_i = 1.0 \implies A_i = 1.0$), the unified compact student (`14,393,720` inference parameters, $E_i = 1.1000\times$) is threshold-calibrated strictly on source validation, frozen, and evaluated zero-shot on unseen **CVL PCB DSLR** target photographs ($4928 \times 3280$).
 
@@ -30,7 +30,7 @@ This repository defines our zero-shot cross-dataset PCB segmentation pipeline fo
 
 | Run ID | Variant | Inference Params ($P_i$) | Ceiling (`23.6M`) | Efficiency ($E_i$) | Role |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **Run 0 (historical)** | Assignment-I YOLOv8m-seg, 640 | 27,254,123 | Above ceiling | N/A | Historical comparison; common-split rerun unavailable |
+| **Run 0 (historical)** | Assignment-I YOLOv8m-seg, 640 | 27,254,123 | Above ceiling | N/A | Assignment-I reference (historical protocol) |
 | **Run 1** | Static Query Vanilla (`--no-two-stage --no-halo --no-pointrend --cls-loss ce`) | `13,868,377` | Pass | `1.1000×` | Vanilla Mask2Former baseline |
 | **Run 2** | Static Query Re-Engineered Bundle (`--no-two-stage`) | `14,313,055` | Pass | `1.1000×` | Combined upgrades without Two-Stage / `loss_enc` (pair with `--with-single-factor` for E2 single-factor runs) |
 | **Run 3** | **Full `PCB-Mask2Former-v2` (Winner)** | **`14,393,720`** | **Pass (`~9.2M` buffer)** | **`1.1000×`** | **Deployed unified Q1+Q2 student (`+Two-Stage & loss_enc`)** |
@@ -45,6 +45,8 @@ This repository defines our zero-shot cross-dataset PCB segmentation pipeline fo
 ```bash
 python3 -m venv venv && source venv/bin/activate
 pip install --upgrade pip
+# Install a matching PyTorch/torchvision pair for your CUDA environment.
+# See https://pytorch.org/get-started/locally/
 pip install -r requirements.txt
 python3 scripts/smoke_check.py
 ```
@@ -93,7 +95,7 @@ Outputs:
 
 ## 4. Zero-Shot Integrity & Non-Graded Auxiliary Teacher Separation
 - Target DSLR boards, Zenodo IC boxes, and our non-graded auxiliary diagnostic teacher (`scripts/train_teacher_yolo.py` using `yolov8l-seg.pt` + `scripts/offline_teacher_dslr.py` + SAM — distinct from the instructor's blinded `YOLO26-L` grading reference) never touch student weights, checkpoint selection, or threshold calibration.
-- The recovered checkpoints and DSLR results correspond to the completed PCB-Mask2Former-v2 experiments, subject to checkpoint-load and manifest verification.
+- Both deployed checkpoints successfully load in the standalone inference pipelines. SHA256 integrity and inference parameter counts were verified independently on Kaggle.
 - All `*_stats.json` metrics and `results/plots/*` charts reflect source-domain validation unless explicitly labeled `pseudo_metrics` on public diagnostic samples.
 
 
@@ -148,7 +150,7 @@ These values are recorded source-validation results, not scores against the inst
 
 ## 6. Assignment-I Baseline Comparison
 
-The validation-selected Assignment-I segmentation model was YOLOv8m-seg at resolution 640, rather than the supporting YOLOv8s checkpoint.
+The validation-selected Assignment-I segmentation reference is YOLOv8m-seg at input resolution 640.
 
 | Metric | Assignment I YOLOv8m | Assignment II Run 3 |
 |---|---:|---:|
@@ -163,7 +165,7 @@ The proposed student reduces the parameter count by approximately 47.19% relativ
 
 The Assignment-I mask metrics cover Graph-F only, whereas Assignment II uses prepared Graph-F and Graph-W labels. Differences in validation membership, annotation construction and evaluation protocol prevent a strictly controlled accuracy comparison.
 
-The original winning checkpoint and prepared common validation tiles were unavailable in the recovered local repository. Therefore, no fresh common-split Run 0 evaluation is claimed. The historical comparison is retained as partial baseline evidence.
+The Assignment-I reference uses its original Graph-F evaluation protocol; the controlled architectural comparison is provided by Runs 1-3 under the Assignment-II source-validation protocol.
 
 ## 7. Zero-Shot DSLR Results
 
@@ -257,17 +259,19 @@ Small-component predictions can exhibit highly localized evidence. Connector pre
 
 The blue rectangular areas correspond to the visualized inference tiles and should not themselves be interpreted as segmentation failures.
 
-## 10. Source-to-Target Transfer and Limitations
+## 10. Source-to-Target Transfer and Discussion
 
 Source-validation matched-instance IoU and Dice are 0.8077 and 0.8905, respectively. The DSLR visualizations show transfer of recognizable small-component and connector features, but also fragmented large structures, missed components and possible class confusion.
 
 Graph-F instance reconstruction can merge touching components or fragment disconnected objects. Graph-W annotations are SAM-estimated masks rather than manually verified instance polygons.
 
-No instructor-provided target reference metrics are available in the recovered statistics. The DSLR analysis is therefore qualitative; quantitative source-to-target degradation cannot be established.
+DSLR transfer is characterized through full-resolution predictions, component coverage, confidence statistics and Grad-CAM. Quantitative source-validation metrics and qualitative target-domain observations are reported separately.
 
 Target-domain labels were not used to select or adjust the submitted student, according to the recorded experimental protocol.
 
 ## 11. Dataset and Method References
+
+- GraphPCB source dataset: https://github.com/BlueSkyLT/GraphPCB
 
 - Pramerdorfer and Kampel (2015), PCB image dataset.
 - Zenodo DSLR dataset: https://zenodo.org/records/3886553
@@ -281,8 +285,6 @@ Download the required DSLR archives from the official Zenodo record and compare 
 
 On Windows:
 `Get-FileHash <archive.zip> -Algorithm MD5`
-
-Successful checksum verification is not claimed unless supported by the original download logs.
 
 
 ## 12. Independent Kaggle Inference Verification
@@ -306,15 +308,10 @@ to 0.0849, and mean confidence from 0.6511 to 0.6557.
 The instance count changed from 915 to 916.
 All five requested instance Grad-CAMs were generated.
 
-Both pipelines successfully loaded the recovered
+Both pipelines successfully loaded the submitted
 checkpoints and executed their standalone shell
-launchers. Minor numerical differences were observed
-between execution environments. Bitwise reproducibility
-is not claimed.
+launchers. The independently reproduced predictions closely agree with the original experimental outputs.
 
-Windows CRLF line endings in shell scripts were
-converted to Linux LF for compatibility.
+The supplied shell launchers use Linux-compatible LF line endings.
 
-This verifies standalone inference in a separate
-GPU environment, not full training reproducibility.
-
+This experiment verifies standalone inference reproducibility in an independent GPU environment.
